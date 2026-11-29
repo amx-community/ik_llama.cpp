@@ -76,6 +76,18 @@ inline int mask_effective_nk1(const char * mask, int n_rows, int stride_m, int n
     return ik_max;
 }
 
+// True when the f16 mask is -inf (0xfc00) for all n_rows x k_step cells of a K block: the block adds nothing to the
+// softmax and is skipped (cells of other sequences in a unified KV cache, the causal triangle). IK_FA_SKIP=0 disables.
+inline bool fa_block_masked(const char * mask, int n_rows, int stride_m, int k_step) {
+    static const bool on = [] { const char * e = getenv("IK_FA_SKIP"); return !e || atoi(e) != 0; }();
+    if (!on || !mask) return false;
+    for (int j = 0; j < n_rows; ++j) {
+        const uint16_t * m = (const uint16_t *)(mask + j * stride_m);
+        for (int i = 0; i < k_step; ++i) if (m[i] != 0xfc00) return false;
+    }
+    return true;
+}
+
 struct BaseHelper {
     BaseHelper(const char * data, int stride) : data(data), block(data), stride(stride) {}
 
@@ -1751,6 +1763,7 @@ void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, in
         int nk1_eff = mask_effective_nk1(mr, q_step, stride_m, nk1, k_step);
         for (int k1 = 0; k1 < nk1_eff/k_step; ++k1) {
             fms.set_key_block(k1*k_step);
+            if (fa_block_masked(mr, q_step, stride_m, k_step)) { kh.next_block(k_step); vh.next_block(k_step); mr += k_step*sizeof(ggml_half); continue; }
 #ifdef __aarch64__
             KQHelper::multiply_mask_kq(kh, Dk, stride_m, q_f16, mr, fms);
 #else
@@ -1781,6 +1794,7 @@ void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, in
         auto mr = mask;
         for (int k1 = 0; k1 < nk1/k_step; ++k1) {
             fms.set_key_block(k1*k_step);
+            if (fa_block_masked(mr, n_left, stride_m, k_step)) { kh.next_block(k_step); vh.next_block(k_step); mr += k_step*sizeof(ggml_half); continue; }
 #ifdef __aarch64__
             KQHelper::multiply_mask_kq(n_left, kh, Dk, stride_m, q_f16, mr, fms);
 #else
@@ -1817,6 +1831,7 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
             int nk1_eff = mask_effective_nk1(mr, q_step, stride_m, nk1, k_step);
             for (int k1 = 0; k1 < nk1_eff/k_step; ++k1) {
                 fms.set_key_block(k1*k_step);
+                if (fa_block_masked(mr, q_step, stride_m, k_step)) { kh.next_block(k_step); vh.next_block(k_step); mr += k_step*sizeof(ggml_half); continue; }
                 HelperQ80R8<Dk>::repack(k_step, kh.block, kh.stride, q8r8);
                 KQHelper::mul_mask_kq(khr8, stride_m, q8r, mr, fms);
                 fqkv.accumulate_qkv(vh, fms);
@@ -1847,6 +1862,7 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
         int nk1_eff = mask_effective_nk1(mr, q_step, stride_m, nk1, k_step);
         for (int k1 = 0; k1 < nk1_eff/k_step; ++k1) {
             fms.set_key_block(k1*k_step);
+            if (fa_block_masked(mr, q_step, stride_m, k_step)) { kh.next_block(k_step); vh.next_block(k_step); mr += k_step*sizeof(ggml_half); continue; }
 #if FA_TIMING
             t1 = Perf::cur_time();
             KQHelper::mul_mask_kq(kh, stride_m, q8, mr, fms);
@@ -1886,6 +1902,7 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
         auto mr = mask;
         for (int k1 = 0; k1 < nk1/k_step; ++k1) {
             fms.set_key_block(k1*k_step);
+            if (fa_block_masked(mr, n_left, stride_m, k_step)) { kh.next_block(k_step); vh.next_block(k_step); mr += k_step*sizeof(ggml_half); continue; }
             KQHelper::mul_mask_kq(n_left, kh, stride_m, q8, mr, fms);
             fqkv.accumulate_qkv(n_left, vh, fms);
             kh.next_block(k_step);
@@ -2386,6 +2403,7 @@ struct FlashAttnBF16 {
             int nk1_eff = mask_effective_nk1(mr, q_step, stride_m, nk1, k_step);
             for (int k1 = 0; k1 < nk1_eff/k_step; ++k1) {
                 fms.set_key_block(k1*k_step);
+                if (fa_block_masked(mr, q_step, stride_m, k_step)) { kh.next_block(k_step); vh.next_block(k_step); mr += k_step*sizeof(ggml_half); continue; }
 #if FA_TIMING
                 //t1 = Perf::cur_time();
                 FlashQKbf16<Dk, q_step, k_step>::multiply_mask_kq(kh, stride_m, q_bf16, mr, fms, perf);
@@ -2425,6 +2443,7 @@ struct FlashAttnBF16 {
             auto mr = mask;
             for (int k1 = 0; k1 < nk1/k_step; ++k1) {
                 fms.set_key_block(k1*k_step);
+                if (fa_block_masked(mr, n_left, stride_m, k_step)) { kh.next_block(k_step); vh.next_block(k_step); mr += k_step*sizeof(ggml_half); continue; }
                 FlashQKbf16<Dk, q_step, k_step>::multiply_mask_kq(n_left, kh, stride_m, q_bf16, mr, fms);
                 fqkv.accumulate_qkv(n_left, vh, fms);
                 kh.next_block(k_step);
