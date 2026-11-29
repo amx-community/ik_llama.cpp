@@ -455,6 +455,61 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                          this_qkv, nullptr, nullptr)) return false;
                 return true;
             }
+            // Few queries (decode, MTP check): all threads gather the selected cells of every query, then the (query, head)
+            // pairs are split across the threads; the generic split below keeps only neq1 of nth threads busy.
+            // IK_FA_IDX_SPLIT=0 restores it.
+            static const bool fa_idx_split = [] { const char * e = getenv("IK_FA_IDX_SPLIT"); return !e || atoi(e) != 0; }();
+            if (fa_idx_split && neq1 <= nth && !sinks && neq2 % nek2 == 0) {
+                for (int iq = 0; iq < neq1; ++iq) {
+                    auto idx = (const int *)((const char *)indexer->data + iq*indexer->nb[1]);
+                    auto M = mask ? (const ggml_fp16_t *)((const char *)mask + iq*stride_m) : nullptr;
+                    auto wk = (char *)work_buffer_in + iq*work_size;
+                    auto wv = wk + row_size_k*nkv;
+                    auto wm = (ggml_fp16_t *)(wv + row_size_v*nkv);
+                    for (int j = ith; j < nkv; j += nth) {
+                        if (idx[j] >= 0) {
+                            std::memcpy(wk + row_size_k*j, (const char *)k + idx[j]*stride_k, row_size_k);
+                            if (k != v) std::memcpy(wv + row_size_v*j, (const char *)v + idx[j]*stride_v, row_size_v);
+                            wm[j] = M ? M[idx[j]] : h_zero;
+                        } else {
+                            std::memset(wk + row_size_k*j, 0, row_size_k);
+                            if (k != v) std::memset(wv + row_size_v*j, 0, row_size_v);
+                            wm[j] = h_inf;
+                        }
+                    }
+                }
+                barrier(barrier_data);
+                const int G = neq2/nek2;
+                const int total = neq1*neq2;
+                const int per = (total + nth - 1)/nth;
+                const int u0 = std::min(total, ith*per), u1 = std::min(total, u0 + per);
+                int cur_iq = -1, this_nkv = 0;
+                for (int u = u0; u < u1; ) {
+                    const int iq = u/neq2, h = u%neq2, ik2 = h/G;
+                    const int hend = std::min({u1 - iq*neq2, (ik2 + 1)*G, (int)neq2});
+                    if (iq != cur_iq) {
+                        cur_iq = iq;
+                        auto idx = (const int *)((const char *)indexer->data + iq*indexer->nb[1]);
+                        int last_found = -1;
+                        for (int j = nkv - 1; j >= 0; --j) if (idx[j] >= 0) { last_found = j; break; }
+                        this_nkv = last_found < 0 ? 0 : 32*((last_found + 1 + 31)/32);
+                    }
+                    if (this_nkv > 0) {
+                        auto wk = (char *)work_buffer_in + iq*work_size;
+                        auto wv = wk + row_size_k*nkv;
+                        auto wm = (ggml_fp16_t *)(wv + row_size_v*nkv);
+                        if (!iqk_flash_attn_impl(int_type_k_in, int_type_v,
+                                Dk, Dv, hend - h, this_nkv, nbq2, row_size_k, row_size_v, 0, Dv,
+                                (const float *)((const char *)q + iq*stride_q + h*nbq2),
+                                wk + ik2*row_size_k/nek2,
+                                k == v ? wk + ik2*row_size_k/nek2 : wv + ik2*row_size_v/nek2,
+                                wm, nullptr, 1, scale, softcap,
+                                qkv + iq*ne1*nb1/sizeof(float) + h*nb1/sizeof(float), nullptr, nullptr)) return false;
+                    }
+                    u += hend - h;
+                }
+                return true;
+            }
             int npt = (neq1 + nth - 1)/nth;
             int ith_mid = nth;
             int neq1_this_thread = npt;
