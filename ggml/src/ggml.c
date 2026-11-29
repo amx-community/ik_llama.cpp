@@ -13931,6 +13931,21 @@ static void ggml_compute_forward_dup(
             {
                 ggml_compute_forward_dup_f32(params, dst);
             } break;
+        case GGML_TYPE_I32:
+            if (dst->type == GGML_TYPE_F32 && ggml_are_same_shape(src0, dst)) {
+                // I32 -> F32 (the GLM5NEXT MTP graph casts inp_pos): small, so thread 0 alone, any strides
+                if (params->ith == 0) {
+                    for (int64_t i3 = 0; i3 < src0->ne[3]; ++i3)
+                    for (int64_t i2 = 0; i2 < src0->ne[2]; ++i2)
+                    for (int64_t i1 = 0; i1 < src0->ne[1]; ++i1)
+                    for (int64_t i0 = 0; i0 < src0->ne[0]; ++i0) {
+                        const int32_t v = *(const int32_t *) ((const char *) src0->data + i0*src0->nb[0] + i1*src0->nb[1] + i2*src0->nb[2] + i3*src0->nb[3]);
+                        *(float *) ((char *) dst->data + i0*dst->nb[0] + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]) = (float) v;
+                    }
+                }
+                break;
+            }
+            GGML_ABORT("fatal error");
         default:
             {
                 GGML_ABORT("fatal error");
