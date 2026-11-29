@@ -333,6 +333,8 @@ struct server_context {
 
     void send_partial_response(server_slot& slot, completion_token_output tkn);
 
+    void send_prompt_progress(server_slot& slot, int32_t processed);
+
     void send_final_response(server_slot& slot);
 
     void send_embedding(const server_slot& slot, const llama_batch& batch);
