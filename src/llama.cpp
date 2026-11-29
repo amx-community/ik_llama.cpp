@@ -8186,6 +8186,19 @@ static int llama_decode_internal(
 #if IK_PRINT_TIMING
             tim1 = ggml_time_us();
 #endif
+            // In embeddings mode nobody reads the logits (res = nullptr below), so the lm_head
+            // (n_vocab x n_embd, ~151K rows for Qwen3) is wasted work: 36 % of an embedding batch of
+            // Qwen3-Embedding-0.6B. Drop the "result_output" node before the graph is allocated.
+            // IK_EMB_KEEP_LOGITS=1 keeps it.
+            if (cparams.embeddings && lctx.model.hparams.nextn_predict_layers == 0 && !has_mtp &&
+                getenv("IK_EMB_KEEP_LOGITS") == nullptr) {
+                int j = 0;
+                for (int i = 0; i < gf->n_nodes; ++i) {
+                    if (strcmp(gf->nodes[i]->name, "result_output") == 0) continue;
+                    gf->nodes[j++] = gf->nodes[i];
+                }
+                gf->n_nodes = j;
+            }
             ggml_backend_sched_alloc_graph(lctx.sched, gf);
 #if IK_PRINT_TIMING
             tim2 = ggml_time_us();
