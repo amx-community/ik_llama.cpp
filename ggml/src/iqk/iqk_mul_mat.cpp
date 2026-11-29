@@ -11,6 +11,7 @@
 
 #if defined IQK_IMPLEMENT
 
+#include <functional>
 #include <cstring>
 #include <cfloat>
 #include <cmath>
@@ -2845,15 +2846,28 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                 }
                 continue;
             }
-            for (int j = 0; j < n_kv; ++j) sorted[j] = j;
             if (c) {
                 iqk_indexer_mask_row(m, iq, 0, n_kv, score_c);
                 auto idx = (const int32_t *)c->data;
                 for (int j = 0; j < n_kv; ++j) score_c[j] += score[idx[j]];
-                std::partial_sort(sorted, sorted + n_top_k, sorted + n_kv, [score_c] (int32_t l, int32_t r) -> bool { return score_c[l] > score_c[r]; });
-            } else {
-                std::partial_sort(sorted, sorted + n_top_k, sorted + n_kv, [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r]; });
             }
+            static const bool topk_sort = getenv("IK_TOPK_SORT") != nullptr;
+            const float * sc = c ? score_c : score;
+            if (!topk_sort) {
+                // threshold selection, O(n_kv) instead of partial_sort's O(n_kv log n_top_k); IK_TOPK_SORT=1 restores it
+                auto vals = (float *)sorted;
+                std::memcpy(vals, sc, n_kv*sizeof(float));
+                std::nth_element(vals, vals + n_top_k - 1, vals + n_kv, std::greater<float>());
+                const float thr = vals[n_top_k - 1];
+                auto out = (int32_t *)((char *)dst->data + dst->nb[1]*iq);
+                int n = 0;
+                for (int j = 0; j < n_kv; ++j) if (sc[j] > thr) out[n++] = j;
+                for (int j = 0; j < n_kv && n < n_top_k; ++j) if (sc[j] == thr) out[n++] = j;
+                for (; n < n_top_k; ++n) out[n] = 0;  // only with NaN scores
+                continue;
+            }
+            for (int j = 0; j < n_kv; ++j) sorted[j] = j;
+            std::partial_sort(sorted, sorted + n_top_k, sorted + n_kv, [sc] (int32_t l, int32_t r) -> bool { return sc[l] > sc[r]; });
             std::memcpy((char *)dst->data + dst->nb[1]*iq, sorted, n_top_k*sizeof(int32_t));
         }
         return true;
@@ -2878,6 +2892,12 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
     }
     n_this_thread *= 32;
     first *= 32;
+    // shared buffers of the parallel selection below (sized by thread 0 before the first barrier): with fewer queries
+    // than threads (decode, MTP check) all threads select the top-k of a query by a 3-pass radix select over the
+    // order-preserving keys of the scores instead of thread 0 alone; IK_TOPK_SERIAL=1 restores the serial selection
+    static std::vector<uint32_t> topk_buf;
+    static const bool topk_serial = getenv("IK_TOPK_SERIAL") != nullptr;
+    if (ith == 0 && topk_buf.size() < (size_t) (nth + 1) * 4096 + 2 * nth) topk_buf.resize((size_t) (nth + 1) * 4096 + 2 * nth);
     auto q_data = (const char *)q->data;
     auto qnb2 = q->nb[2];
     if (from_float) {
@@ -2959,6 +2979,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             }
             continue;
         }
+        if (topk_serial) {
         if (ith == 0) {
             if (c) {
                 iqk_indexer_mask_row(m, iq, 0, n_kv, score_c);
@@ -2967,6 +2988,70 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             }
             iqk_bucket_topk(n_kv, n_top_k, score_c, sorted, idx_inf, k_n_bucket, counts, idx_aux);
             std::memcpy((char *)dst->data + dst->nb[1]*iq, sorted, n_top_k*sizeof(int32_t));
+        }
+        } else {
+            // cells of this thread: scores (mask + block score) -> order-preserving keys, in place
+            const int cper = (n_kv + nth - 1)/nth;
+            const int cs = std::min(n_kv, ith*cper), ce = std::min(n_kv, cs + cper);
+            if (c && ce > cs) {
+                iqk_indexer_mask_row(m, iq, cs, ce - cs, score_c + cs);
+                auto idx = (const int32_t *)c->data;
+                for (int j = cs; j < ce; ++j) score_c[j] += score[idx[j]];
+            }
+            auto keys = (uint32_t *)score_c;
+            for (int j = cs; j < ce; ++j) {
+                uint32_t u; std::memcpy(&u, score_c + j, 4);
+                keys[j] = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+            }
+            uint32_t * H = topk_buf.data();
+            uint32_t * tot = H + (size_t) nth * 4096;
+            uint32_t * cnt = tot + 4096;
+            uint32_t prefix = 0, pmask = 0;
+            int need = n_top_k;
+            for (int pass = 0; pass < 3; ++pass) {
+                const int sh = pass == 0 ? 20 : pass == 1 ? 8 : 0;
+                const int nb = pass == 2 ? 256 : 4096;
+                uint32_t * h = H + (size_t) ith * 4096;
+                std::memset(h, 0, nb * sizeof(uint32_t));
+                for (int j = cs; j < ce; ++j) {
+                    const uint32_t kk = keys[j];
+                    if ((kk & pmask) == prefix) ++h[(kk >> sh) & (nb - 1)];
+                }
+                barrier(barrier_data);
+                const int bper = (nb + nth - 1)/nth;
+                for (int b = ith*bper; b < std::min(nb, (ith + 1)*bper); ++b) {
+                    uint32_t sum = 0;
+                    for (int t = 0; t < nth; ++t) sum += H[(size_t) t * 4096 + b];
+                    tot[b] = sum;
+                }
+                barrier(barrier_data);
+                int acc = 0, b = nb - 1;
+                for (; b > 0; --b) {
+                    if (acc + (int) tot[b] >= need) break;
+                    acc += tot[b];
+                }
+                need -= acc;
+                prefix |= (uint32_t) b << sh;
+                pmask  |= (uint32_t) (nb - 1) << sh;
+            }
+            // prefix = key of the n_top_k-th largest; need = how many of the cells equal to it are taken
+            const uint32_t T = prefix;
+            uint32_t n_gt = 0, n_eq = 0;
+            for (int j = cs; j < ce; ++j) { n_gt += keys[j] > T; n_eq += keys[j] == T; }
+            cnt[2*ith] = n_gt; cnt[2*ith + 1] = n_eq;
+            barrier(barrier_data);
+            uint32_t off_gt = 0, off_eq = 0, all_gt = 0;
+            for (int t = 0; t < nth; ++t) {
+                if (t < ith) { off_gt += cnt[2*t]; off_eq += cnt[2*t + 1]; }
+                all_gt += cnt[2*t];
+            }
+            int take_eq = std::max(0, std::min((int) n_eq, need - (int) off_eq));
+            auto out = (int32_t *)((char *)dst->data + dst->nb[1]*iq);
+            int pg = off_gt, pe = all_gt + off_eq;
+            for (int j = cs; j < ce; ++j) {
+                if (keys[j] > T) out[pg++] = j;
+                else if (keys[j] == T && take_eq > 0) { out[pe++] = j; --take_eq; }
+            }
         }
         if (iq + 1 < q->ne[2]) {
             barrier(barrier_data);
