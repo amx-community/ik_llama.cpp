@@ -218,6 +218,111 @@ static ggml_tensor * build_glm5next_dsa_top_k(
     return top_k;
 }
 
+// The k-pool DSA selection through the fused INDEXER_TOPK op. Pool keys live in kp_l and are pooled again
+// only for the pools this ubatch wrote; the per-cell bias (causal + boost for the query's incomplete tail, -inf for
+// pools that are not complete) and the cell -> pool map are the qwen4exp QSA inputs. Returns the selected cells
+// [top_k + r - 1, n_tokens], or null when the budget covers the whole cache (dense attention).
+static ggml_tensor * build_glm5next_dsa_fused(
+        llm_build_context & llm,
+        ggml_cgraph * gf, int il,
+        ggml_tensor * cur,            // [n_embd, n_tokens] — normed input to the attention block
+        ggml_tensor * qr,             // [q_lora_rank, n_tokens]
+        ggml_tensor * KQ_mask) {
+    auto & lctx    = llm.lctx;
+    auto & ctx0    = llm.ctx0;
+    auto & hparams = llm.hparams;
+    auto & model   = llm.model;
+    auto & kv_self = lctx.kv_self;
+    auto & cb      = llm.cb;
+    auto & layer   = model.layers[il];
+
+    const int32_t d     = hparams.indexer_head_size;
+    const int32_t nh    = hparams.indexer_n_head;
+    const int32_t r     = hparams.indexer_block_size;
+    const int32_t n_kv  = llm.n_kv;
+    const int32_t n_tok = llm.n_tokens;
+
+    ggml_tensor * kr_cache = kv_self.kr_l[il];
+    ggml_tensor * kp_cache = kv_self.kp_l[il];
+
+    // indexer key (LayerNorm) and gate per token, packed [key; gate] into the cell's kr row
+    ggml_tensor * k = ggml_mul_mat(ctx0, layer.indexer_attn_k, cur);
+    k = llm_build_context::llm_build_norm(ctx0, k, hparams, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, cb, il);
+    cb(k, "dsa_indexer_k", il);
+    ggml_tensor * g = ggml_mul_mat(ctx0, layer.indexer_comp_wgate, cur);
+    cb(g, "dsa_indexer_gate", il);
+    ggml_tensor * packed = ggml_reshape_2d(ctx0, ggml_concat(ctx0, k, g, 0), 2 * d, n_tok);
+    const size_t kr_row = ggml_row_size(kr_cache->type, 2 * d);
+    ggml_tensor * kr_cpy = ggml_cpy(ctx0, packed, ggml_view_2d(ctx0, kr_cache, 2 * d, n_tok, kr_row, kr_row * llm.kv_head));
+    if ((size_t) il < lctx.dsa_cache_copies.size()) {
+        lctx.dsa_cache_copies[il].cpy  = kr_cpy;
+        lctx.dsa_cache_copies[il].step = kr_cache->nb[1];
+    }
+    ggml_build_forward_expand(gf, kr_cpy);
+
+    const int32_t n_blocks = (n_kv + r - 1)/r;
+    const int32_t n_win = lctx.qsa_stale() ? n_blocks : std::min(n_blocks, (n_tok + r - 1)/r + 1);
+
+    llama_context::qsa_input * inp = nullptr;
+    for (auto & q : lctx.inp_qsa) {
+        if (q.ratio == r) { inp = &q; break; }
+    }
+    if (!inp) {
+        lctx.inp_qsa.emplace_back();
+        inp = &lctx.inp_qsa.back();
+        inp->ratio      = r;
+        inp->cell_blk   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv);
+        inp->bias       = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, n_tok);
+        inp->win_blocks = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_win);
+        inp->win_cells  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, r*n_win);
+        inp->win_pos    = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, GGML_MROPE_SECTIONS*n_win);
+        inp->head_w     = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, nh, n_tok);
+        for (ggml_tensor * t : {inp->cell_blk, inp->bias, inp->win_blocks, inp->win_cells, inp->win_pos, inp->head_w}) {
+            ggml_set_input(t);
+            ggml_build_forward_expand(gf, t);
+        }
+        auto causal = ggml_view_2d(ctx0, KQ_mask, n_kv, n_tok, KQ_mask->nb[1], 0);
+        inp->cut_mask = ggml_add(ctx0, causal, inp->bias);
+        cb(inp->cut_mask, "dsa_cut_mask", il);
+    }
+
+    // pool key = softmax over the r members of (gate + ape), channel by channel, times the keys
+    ggml_tensor * all = ggml_view_2d(ctx0, kr_cache, 2 * d, n_kv, kr_row, 0);
+    ggml_tensor * members = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, all, inp->win_cells), 2 * d, r, n_win);
+    ggml_tensor * m_k = ggml_cont(ctx0, ggml_view_3d(ctx0, members, d, r, n_win, members->nb[1], members->nb[2], 0));
+    ggml_tensor * m_g = ggml_cont(ctx0, ggml_view_3d(ctx0, members, d, r, n_win, members->nb[1], members->nb[2],
+            ggml_row_size(members->type, d)));
+    m_g = ggml_add(ctx0, m_g, layer.indexer_comp_ape);                       // ape [d, r] repeats over the pools
+    ggml_tensor * w = ggml_soft_max(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, m_g, 1, 0, 2, 3)));   // [r, d, n_win]
+    ggml_tensor * v = ggml_cont(ctx0, ggml_permute(ctx0, m_k, 1, 0, 2, 3));
+    ggml_tensor * pooled = ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, ggml_mul(ctx0, v, w)), d, n_win);
+    cb(pooled, "dsa_k_win", il);
+
+    // score against the scatter's result so the read depends on the write
+    ggml_tensor * kp_all = ggml_set_rows(ctx0, kp_cache, pooled, inp->win_blocks);
+    cb(kp_all, "dsa_k_scatter", il);
+    ggml_tensor * keys = ggml_view_2d(ctx0, kp_all, d, n_blocks, ggml_row_size(kp_cache->type, d), 0);
+
+    const int32_t top_k_cells = lctx.cparams.dsa_top_k > 0 ? lctx.cparams.dsa_top_k : (int32_t) hparams.indexer_top_k;
+    const int32_t width = top_k_cells + r - 1;
+    if (width >= n_kv) {
+        ggml_build_forward_expand(gf, kp_all);   // the pools must still enter the cache
+        return nullptr;
+    }
+
+    ggml_tensor * q = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, layer.indexer_attn_q_b, qr), d, nh, n_tok);
+    cb(q, "dsa_indexer_q", il);
+    // relu(x*s) == s*relu(x) for s > 0: the scale folds into the head weights
+    ggml_tensor * wts = ggml_scale(ctx0, ggml_mul_mat(ctx0, layer.indexer_proj, cur), 1.0f / sqrtf(float(d * nh)));
+    cb(wts, "dsa_indexer_weights", il);
+
+    ggml_tensor * top_k = ggml_indexer_topk(ctx0, keys, q, wts, inp->cut_mask, inp->cell_blk, GGML_UNARY_OP_RELU, width,
+            0, false, nullptr);
+    cb(top_k, "dsa_top_k", il);
+    ggml_build_forward_expand(gf, top_k);
+    return top_k;
+}
+
 // q = wq_b(wq_a(x))                        → [n_head * head_dim, n_tokens]
 // Qcur = wk_b(permute(q))                  → [kv_lora_rank, n_tokens, n_head]  (absorbed)
 // kv_cmpr = norm(wkv_a_mqa(x))             → [kv_lora_rank, n_tokens]
@@ -266,7 +371,10 @@ static ggml_tensor * build_glm5next_mla_attention(
     // DSA k-pool indexer: score k-pools and pick top_k cells (null = dense fallback).
     // Gate: --dsa flag + indexer tensors present + kpool > 0 + pool metadata created.
     ggml_tensor * top_k = nullptr;
-    if (lctx.cparams.dsa && layer.indexer_attn_q_b && hparams.indexer_block_size > 0 && pool_cells) {
+    if (lctx.cparams.dsa && layer.indexer_attn_q_b && hparams.indexer_block_size > 0 &&
+            il < (int) kv_self.kp_l.size() && kv_self.kp_l[il]) {
+        top_k = build_glm5next_dsa_fused(llm, gf, il, cur, qr, KQ_mask);
+    } else if (lctx.cparams.dsa && layer.indexer_attn_q_b && hparams.indexer_block_size > 0 && pool_cells) {
         top_k = build_glm5next_dsa_top_k(llm, gf, il, cur, qr, pool_cells, pool_bias, tail_cells, ape_slots);
     }
 
@@ -427,7 +535,8 @@ ggml_cgraph * llm_build_context::build_glm5next_mtp() {
         && hparams.indexer_head_size > 0
         && hparams.indexer_block_size > 0
         && il < (int) lctx.kv_self.kr_l.size()
-        && lctx.kv_self.kr_l[il] != nullptr;
+        && lctx.kv_self.kr_l[il] != nullptr
+        && !(il < (int) lctx.kv_self.kp_l.size() && lctx.kv_self.kp_l[il]);   // the fused path has no pool inputs
     if (use_dsa) {
         const int64_t r      = hparams.indexer_block_size;
         const int64_t n_kv   = this->n_kv;
@@ -548,7 +657,8 @@ ggml_cgraph * llm_build_context::build_glm5next() {
     const bool use_dsa = lctx.cparams.dsa
         && hparams.indexer_head_size > 0
         && hparams.indexer_block_size > 0
-        && !lctx.kv_self.kr_l.empty();
+        && !lctx.kv_self.kr_l.empty()
+        && lctx.kv_self.kp_l.empty();   // the fused path (kp_l) does not read the k-pool inputs
     if (use_dsa) {
         const int64_t r      = hparams.indexer_block_size;
         const int64_t n_kv   = this->n_kv;
