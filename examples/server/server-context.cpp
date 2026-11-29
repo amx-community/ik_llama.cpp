@@ -4577,7 +4577,10 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                     }
 
                     int p0 = system_tokens.size() + slot.cache_tokens.pos_next();
-                    common_batch_add(batch, cur_tok, p0, { slot.id }, slot.need_embd());
+                    // MTP takes the hidden rows from ctx->embd regardless of these flags; logits for every
+                    // prompt token cost lm_head over the whole batch and a ~2 GB copy (IK_MTP_PROMPT_LOGITS=1 restores)
+                    static const bool mtp_prompt_logits = [] { const char * e = getenv("IK_MTP_PROMPT_LOGITS"); return e && atoi(e) > 0; }();
+                    common_batch_add(batch, cur_tok, p0, { slot.id }, mtp_prompt_logits ? slot.need_embd() : slot.embedding);
 
                     slot.cache_tokens.push_back(cur_tok);
 
