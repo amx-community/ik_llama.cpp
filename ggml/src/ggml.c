@@ -16,6 +16,7 @@
 #include "iqk/iqk_cpu_ops.h"
 #if GGML_USE_IQK_MULMAT
 #include "iqk/iqk_mul_mat.h"
+#include "iqk/iqk_amx.h"
 #include "iqk/iqk_config.h"
 #endif
 
@@ -19259,6 +19260,36 @@ static int ggml_compute_forward_mul_mat(
     //   compute by src0 rows
 
 #if GGML_USE_IQK_MULMAT
+    // AMX-BF16 path for weights with many activation rows (prompt processing), see iqk/iqk_amx.cpp
+    {
+        static int amx_min_rows = -1;
+        if (amx_min_rows < 0) {
+            const char * e = getenv("IK_AMX_MIN_ROWS");
+            amx_min_rows = e ? atoi(e) : 64;
+        }
+        const int amx_type = type == GGML_TYPE_Q8_0_R8 ? IQK_AMX_Q8_0_R8 : type == GGML_TYPE_Q8_0 ? IQK_AMX_Q8_0 :
+                             iqk_amx_deq_supported(type) ? IQK_AMX_DEQ_BASE + (int) type : 0;
+        // rows of src1/dst contiguous across dims 1-3 (a 2-D weight times [K, a, b, c]) make one matrix of a*b*c rows
+        const bool amx_flat = ne02 == 1 && ne03 == 1 && nb12 == nb11*ne11 && nb13 == nb12*ne12 &&
+                              nb2 == nb1*ne1 && nb3 == nb2*ne2;
+        const int64_t amx_rows = amx_flat ? ne11*ne12*ne13 : ne11;
+        if (amx_type && dst->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && amx_rows >= amx_min_rows &&
+            ne02 == 1 && ne03 == 1 && (amx_flat || (ne12 == 1 && ne13 == 1)) && iqk_amx_supports(amx_type, ne01, ne00)) {
+            static int amx_ref = -1;
+            if (amx_ref < 0) { const char * e = getenv("IK_AMX_REF"); amx_ref = e && e[0] == '1'; }
+            if (amx_ref) {
+                iqk_amx_ref_mul_mat(amx_type, ne01, amx_rows, ne00, src0->data, nb01, (const char *) src1->data, nb11,
+                                    (float *) dst->data, nb1, ith, nth);
+                return node_n;
+            }
+            if (ith == 0) iqk_amx_prepare(amx_rows, ne00);
+            ggml_barrier(params->shared);
+            iqk_amx_convert(amx_rows, ne00, (const char *) src1->data, nb11, ith, nth);
+            ggml_barrier(params->shared);
+            iqk_amx_mul_mat(amx_type, ne01, amx_rows, ne00, src0->data, nb01, (float *) dst->data, nb1, ith, nth);
+            return node_n;
+        }
+    }
     if (dst->type == GGML_TYPE_F32 && (src1->type == vec_dot_type || vec_dot_type == type_traits[type].vec_dot_type)) {
         if (iqk_mul_mat_4d(ne01, ne11, ne00,
                     ne02, ne03, ne12, ne13, nb02, nb03, nb12, nb13, nb2/sizeof(float), nb3/sizeof(float),
@@ -19619,9 +19650,39 @@ static void ggml_compute_forward_mul_mat_id(
 
         const int chunks_per_expert = MAX(1, MIN(nth, (int)(ne01 / 32)));
 
+        // AMX-BF16 for experts with >= IK_AMX_MOE_MIN rows in this ubatch (0 disables); the rest stays on iqk below
+        int amx_min = 0;
+        {
+            static int amx_moe_min_rows = -1;
+            if (amx_moe_min_rows < 0) {
+                const char * e = getenv("IK_AMX_MOE_MIN");
+                amx_moe_min_rows = e ? atoi(e) : 32;
+            }
+            int amx_type = type == GGML_TYPE_Q8_0_R8 ? IQK_AMX_Q8_0_R8 : type == GGML_TYPE_Q8_0 ? IQK_AMX_Q8_0 : 0;
+            // experts of other types (IQ3_S, IQ4_XS, K-quants, ...) are converted per work item, see iqk_amx_moe_conv_supported
+            const int amx_src = !amx_type && iqk_amx_moe_conv_supported(type, ne01, ne00) ? (int) type : 0;
+            if (amx_src) amx_type = IQK_AMX_Q8_0_R8;
+            static int amx_ref = -1;
+            if (amx_ref < 0) { const char * e = getenv("IK_AMX_REF"); amx_ref = e && e[0] == '1'; }
+            if (amx_ref && amx_type && !amx_src && src1->type == GGML_TYPE_F32 && ne00 % 32 == 0) {
+                iqk_amx_moe_ref(amx_type, n_as, matrix_row_counts, matrix_rows, ne12, ne01, ne00, (const char *) src0->data, NULL,
+                                nb02, nb01, ne11, (const char *) src1->data, nb11, nb12, (float *) dst->data, nb1, nb2, ith, nth);
+                return;
+            }
+            if (amx_moe_min_rows > 0 && amx_type && src1->type == GGML_TYPE_F32 && iqk_amx_supports(amx_type, ne01, ne00)) {
+                if (ith == 0) { iqk_amx_moe_set_src(amx_src); iqk_amx_moe_prepare(n_as, matrix_row_counts, amx_moe_min_rows, ne01, ne00, nth); }
+                ggml_barrier(params->shared);
+                iqk_amx_moe_gather(matrix_row_counts, matrix_rows, ne12, ne11, (const char *) src1->data, nb11, nb12, ne00, ith, nth);
+                ggml_barrier(params->shared);
+                iqk_amx_moe_mul_mat(amx_type, matrix_row_counts, matrix_rows, ne12, ne01, ne00, (const char *) src0->data,
+                                    nb02, nb01, (float *) dst->data, nb1, nb2, ith, nth);
+                amx_min = amx_moe_min_rows;
+            }
+        }
+
         int total_chunks = 0;
         for (int a = 0; a < n_as; a++) {
-            if (matrix_row_counts[a] > 0) total_chunks += chunks_per_expert;
+            if (matrix_row_counts[a] > 0 && !(amx_min > 0 && matrix_row_counts[a] >= amx_min)) total_chunks += chunks_per_expert;
         }
 
         int chunk_id = ith;
@@ -19629,7 +19690,7 @@ static void ggml_compute_forward_mul_mat_id(
             // Map global chunk_id to (expert_index, local_chunk_index)
             int acc = 0, cur_a = -1, local_chunk = 0;
             for (int a = 0; a < n_as; a++) {
-                if (matrix_row_counts[a] == 0) continue;
+                if (matrix_row_counts[a] == 0 || (amx_min > 0 && matrix_row_counts[a] >= amx_min)) continue;
                 if (chunk_id < acc + chunks_per_expert) {
                     cur_a = a;
                     local_chunk = chunk_id - acc;
@@ -19961,9 +20022,45 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
 
     const int chunks_per_expert_ug = MAX(1, MIN(nth, (int)(nr0_base / 32)));
 
+    // AMX-BF16 for experts with >= IK_AMX_MOE_MIN rows in this ubatch (0 disables); the rest stays on iqk below
+    int amx_min = 0;
+    {
+        static int amx_moe_min_rows = -1;
+        if (amx_moe_min_rows < 0) {
+            const char * e = getenv("IK_AMX_MOE_MIN");
+            amx_moe_min_rows = e ? atoi(e) : 32;
+        }
+        int amx_type = type == GGML_TYPE_Q8_0_R8 ? IQK_AMX_Q8_0_R8 : type == GGML_TYPE_Q8_0 ? IQK_AMX_Q8_0 : 0;
+        // experts of other types (IQ3_S, IQ4_XS, K-quants, ...) are converted per work item, see iqk_amx_moe_conv_supported
+        const int amx_src = !amx_type && iqk_amx_moe_conv_supported(type, nr0_base, ne00) ? (int) type : 0;
+        if (amx_src) amx_type = IQK_AMX_Q8_0_R8;
+        static int amx_ref = -1;
+        if (amx_ref < 0) { const char * e = getenv("IK_AMX_REF"); amx_ref = e && e[0] == '1'; }
+        if (amx_ref && amx_type && !amx_src && src1->type == GGML_TYPE_F32 && dst->op_params[0] == GGML_UNARY_OP_SILU &&
+            !up_b && !gate_b && limit <= 1e-6f && ne00 % 32 == 0) {
+            const char * w_gate = src0_2 ? (const char *) src0_2->data : (const char *) src0_1->data;
+            const char * w_up   = src0_2 ? (const char *) src0_1->data : (const char *) src0_1->data + nb02/2;
+            iqk_amx_moe_ref(amx_type, n_as, matrix_row_counts, matrix_rows, ne12, nr0_base, ne00, w_gate, w_up, nb02, nb01,
+                            ne11, (const char *) src1->data, nb11, nb12, (float *) dst->data, nb1, nb2, ith, nth);
+            return;
+        }
+        if (amx_moe_min_rows > 0 && amx_type && src1->type == GGML_TYPE_F32 && dst->op_params[0] == GGML_UNARY_OP_SILU &&
+            !up_b && !gate_b && iqk_amx_supports(amx_type, nr0_base, ne00)) {
+            if (ith == 0) { iqk_amx_moe_set_src(amx_src); iqk_amx_moe_set_limit(limit); iqk_amx_moe_prepare(n_as, matrix_row_counts, amx_moe_min_rows, nr0_base, ne00, nth); }
+            ggml_barrier(params->shared);
+            iqk_amx_moe_gather(matrix_row_counts, matrix_rows, ne12, ne11, (const char *) src1->data, nb11, nb12, ne00, ith, nth);
+            ggml_barrier(params->shared);
+            const char * w_gate = src0_2 ? (const char *) src0_2->data : (const char *) src0_1->data;
+            const char * w_up   = src0_2 ? (const char *) src0_1->data : (const char *) src0_1->data + nb02/2;
+            iqk_amx_moe_up_gate(amx_type, matrix_row_counts, matrix_rows, ne12, nr0_base, ne00, w_gate, w_up, nb02, nb01,
+                                (float *) dst->data, nb1, nb2, ith, nth);
+            amx_min = amx_moe_min_rows;
+        }
+    }
+
     int total_chunks_ug = 0;
     for (int a = 0; a < n_as; a++) {
-        if (matrix_row_counts[a] > 0) total_chunks_ug += chunks_per_expert_ug;
+        if (matrix_row_counts[a] > 0 && !(amx_min > 0 && matrix_row_counts[a] >= amx_min)) total_chunks_ug += chunks_per_expert_ug;
     }
 
     int last_a = 0;
@@ -19972,7 +20069,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
     while (chunk_id_ug < total_chunks_ug) {
         int acc = last_acc, cur_a = -1, local_chunk = 0;
         for (int a = last_a; a < n_as; a++) {
-            if (matrix_row_counts[a] == 0) continue;
+            if (matrix_row_counts[a] == 0 || (amx_min > 0 && matrix_row_counts[a] >= amx_min)) continue;
             if (chunk_id_ug < acc + chunks_per_expert_ug) {
                 cur_a = a;
                 local_chunk = chunk_id_ug - acc;
@@ -20102,6 +20199,36 @@ static void ggml_compute_forward_mul_mat_up_gate(
     ggml_from_float_t const from_float = type_traits[vec_dot_type].from_float;
 
     char * wdata = params->wdata;
+
+    // AMX-BF16 for the dense fused up/gate as one expert with all rows; op_params[2]
+    // (situ_beta, 4 by default) is set for every fused up/gate and used only by SITU_GLU, so it is not a condition here
+    {
+        static int amx_dense_ug = -1, amx_min_rows = -1;
+        if (amx_dense_ug < 0) { const char * e = getenv("IK_AMX_DENSE_UG"); amx_dense_ug = !e || atoi(e) != 0; }
+        if (amx_min_rows < 0) { const char * e = getenv("IK_AMX_MIN_ROWS"); amx_min_rows = e ? atoi(e) : 64; }
+        const float amx_limit = *(const float *)(dst->op_params + 1);
+        int amx_type = type == GGML_TYPE_Q8_0_R8 ? IQK_AMX_Q8_0_R8 : type == GGML_TYPE_Q8_0 ? IQK_AMX_Q8_0 : 0;
+        const int amx_src = !amx_type && iqk_amx_moe_conv_supported(type, ne01, ne00) ? (int) type : 0;
+        if (amx_src) amx_type = IQK_AMX_Q8_0_R8;
+        if (amx_dense_ug && amx_type && src1->type == GGML_TYPE_F32 && dst->op_params[0] == GGML_UNARY_OP_SILU &&
+            ne11 >= amx_min_rows && ne12 == 1 && ne13 == 1 && iqk_amx_supports(amx_type, ne01, ne00) &&
+            params->wsize >= (size_t) ne11 * 8 + 64) {
+            int32_t * rows = (int32_t *) params->wdata;            // mmid_row_mapping {i1, i2} x ne11
+            int64_t * counts = (int64_t *) ((char *) params->wdata + ((size_t) ne11 * 8 + 63) / 64 * 64);
+            for (int64_t r = ith; r < ne11; r += nth) { rows[2*r] = (int32_t) r; rows[2*r + 1] = 0; }
+            if (ith == 0) {
+                counts[0] = ne11;
+                iqk_amx_moe_set_src(amx_src); iqk_amx_moe_set_limit(amx_limit);
+                iqk_amx_moe_prepare(1, counts, 1, ne01, ne00, nth);
+            }
+            ggml_barrier(params->shared);
+            iqk_amx_moe_gather(counts, rows, ne11, ne11, (const char *) src1->data, nb11, nb12, ne00, ith, nth);
+            ggml_barrier(params->shared);
+            iqk_amx_moe_up_gate(amx_type, counts, rows, ne11, ne01, ne00, (const char *) dst->src[1]->data,
+                                (const char *) dst->src[0]->data, 0, nb01, (float *) dst->data, nb1, nb2, ith, nth);
+            return;
+        }
+    }
 
     const size_t nbw1 = ggml_row_size(vec_dot_type, ne10);
     const size_t nbw2 = nbw1*ne11;

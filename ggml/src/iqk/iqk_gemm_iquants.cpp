@@ -3458,6 +3458,13 @@ bool iqk_convert_iquants_q80_r8(int type, int n, const void * vx, size_t bx, voi
     return true;
 }
 
+// IQ3_S -> Q8_0_R8 (exact int8 values, per-32 scale d*(2s+1) in fp16) for the AMX MoE path in iqk_amx.cpp
+bool iqk_amx_convert_iq3_s_q8_0_r8(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
+    if (n%QK_K != 0 || nrc_x%8 != 0) return false;
+    iqk_convert_iq3_s_q8_0_r8(n, vx, bx, vy, nrc_x);
+    return true;
+}
+
 #else
 // --------------------------------------- __aarch64__ ---------------------------------------------
 
