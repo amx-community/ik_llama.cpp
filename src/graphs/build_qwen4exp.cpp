@@ -311,7 +311,7 @@ static ggml_tensor * qwen4exp_qsa_mask(
 
     // a raw key never changes once written, so only the blocks this ubatch wrote need pooling
     // again: n_tokens consecutive cells span n_tokens/r, plus one when the run straddles
-    const int32_t n_win = lctx.qsa_pooled_stale ? n_blocks : std::min(n_blocks, (n_tokens + r - 1)/r + 1);
+    const int32_t n_win = lctx.qsa_stale() ? n_blocks : std::min(n_blocks, (n_tokens + r - 1)/r + 1);
 
     const bool pad_bias = n_tokens > GGML_KQ_MASK_PAD;
 

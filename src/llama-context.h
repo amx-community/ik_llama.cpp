@@ -771,6 +771,8 @@ struct llama_context {
     // the pooled block keys no longer match the raw indexer keys and the next built graph must
     // pool every block; set on state restore and defrag, cleared by that graph's host fill
     bool qsa_pooled_stale = false;
+    bool qsa_pooled_stale_mtp = false;   // the same for the MTP graph's layers (GLM5NEXT fused DSA)
+    bool & qsa_stale() { return cparams.mtp_op_type == MTP_OP_NONE ? qsa_pooled_stale : qsa_pooled_stale_mtp; }
 
     // token at each position of a sequence, read by the PLE n-gram hash
     std::map<llama_seq_id, std::vector<llama_token>> ple_hist;

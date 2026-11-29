@@ -713,7 +713,7 @@ static void why_not_reuse_previous(const llama_batch & u_batch, const llama_cont
 
 bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash) {
     if (!cparams.graph_reuse) return false;
-    if (qsa_pooled_stale) return false; // the rebuild needs a graph with the full pooling window
+    if (qsa_stale()) return false; // the rebuild needs a graph with the full pooling window
     auto the_prev = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
     if (!the_prev || !the_prev->graph) return false;
     if (u_batch.embd) return false;
@@ -1468,6 +1468,13 @@ static bool llama_kv_cache_init(
     if (has_qwen4exp_indexer) {
         cache.kp_l.resize(n_layer, nullptr);
     }
+    // GLM5NEXT DSA through the fused indexer op keeps one pooled key per pool, like qwen4exp (IK_GLM_DSA_FUSED=0: off)
+    const bool glm_fused_dsa = model.arch == LLM_ARCH_GLM5NEXT && has_glm_dsa_indexer && cparams.dsa &&
+            cparams.fused_idx_topk && hparams.indexer_block_size > 0 &&
+            [] { const char * e = getenv("IK_GLM_DSA_FUSED"); return !e || atoi(e) != 0; }();
+    if (glm_fused_dsa) {
+        cache.kp_l.resize(n_layer, nullptr);
+    }
 
     std::vector<size_t> mem_split(model.splits.size(), 0);
 
@@ -1595,6 +1602,14 @@ static bool llama_kv_cache_init(
                 ggml_tensor * kr = ggml_new_tensor_2d(ctx, idx_type_k, idx_row, kv_size);
                 ggml_format_name(kr, "cache_kr_l%d", i);
                 cache.kr_l[i] = kr;
+                // pooled keys for the fused DSA path, also for the NextN (MTP) layer unless IK_GLM_DSA_FUSED_MTP=0
+                static const bool glm_fused_mtp = [] { const char * e = getenv("IK_GLM_DSA_FUSED_MTP"); return !e || atoi(e) != 0; }();
+                if (glm_fused_dsa && (!is_mtp_tail_layer || glm_fused_mtp)) {
+                    const uint32_t r = hparams.indexer_block_size;
+                    ggml_tensor * kp = ggml_new_tensor_2d(ctx, idx_type_k, hparams.indexer_head_size, (kv_size + r - 1)/r);
+                    ggml_format_name(kp, "cache_kp_l%d", i);
+                    cache.kp_l[i] = kp;
+                }
             }
             if (!cparams.flash_attn && cparams.mla_attn == 1) {
                 ggml_tensor * kvt = ggml_new_tensor_1d(ctx, cache.type_v, kv_lora_rank*kv_size);
@@ -6385,7 +6400,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         // scatter writes the same correct value twice rather than an unrelated block
         std::vector<int32_t> touched;
         touched.reserve(n_win);
-        if (lctx.qsa_pooled_stale) {
+        if (lctx.qsa_stale()) {
             for (int32_t b = 0; b < n_blocks; ++b) {
                 touched.push_back((int32_t) b);
             }
@@ -6472,7 +6487,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
 
         // a reused graph was built with the narrow window, so clearing on `touched` alone would
         // leave the blocks it could not reach at zero
-        lctx.qsa_pooled_stale = (int32_t) touched.size() > n_win;
+        lctx.qsa_stale() = (int32_t) touched.size() > n_win;
     }
 
     if (batch.token && lctx.inp_tokens) {
@@ -8168,7 +8183,7 @@ static int llama_decode_internal(
                         lctx.swa_window_view.win_off,
                         seq_fingerprint, state_hash, gf});
                 // a graph that re-pools every QSA block must not be reused by the next tokens
-                if (lctx.qsa_pooled_stale) {
+                if (lctx.qsa_stale()) {
                     prev.reset();
                 }
             }
@@ -8872,6 +8887,7 @@ static void llama_kv_cache_defrag_internal(struct llama_context & lctx) {
     // blocks are keyed by cell index, so moving cells changes every touched block's membership;
     // the pooled block keys must be rebuilt from the moved indexer keys
     lctx.qsa_pooled_stale = !kv_self.kp_l.empty();
+    lctx.qsa_pooled_stale_mtp = lctx.qsa_pooled_stale;
 
     // defrag moves cells from the end of the cache into earlier holes
     kv_self.cells_disordered = true;
@@ -13487,6 +13503,7 @@ struct llama_data_read {
         // builder rebuilds only the blocks an ubatch writes into, so the next graph must pool
         // every block once
         ctx->qsa_pooled_stale = !kv_self.kp_l.empty();
+        ctx->qsa_pooled_stale_mtp = ctx->qsa_pooled_stale;
 
         if (ctx->model.arch == LLM_ARCH_OPENPANGU &&
             !read_openpangu_state(ctx, n_layer, seq_id, false)) {
