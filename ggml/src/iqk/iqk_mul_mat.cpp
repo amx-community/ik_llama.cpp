@@ -24,6 +24,7 @@
 
 #include "ggml-impl.h"
 #include "ggml-quants.h"
+#include "iqk_amx.h"
 #include "iqk_mul_mat.h"
 #include "iqk_quantize.h"
 #include "iqk_flash_impl.h"
@@ -2722,6 +2723,44 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
         }
         k_nb1 = row_size;
         barrier(barrier_data);
+    }
+
+    // AMX block scores for prompt processing (IK_AMX_TOPK), see iqk_amx.cpp
+    if (!select_groups && q->ne[2] >= nth && k_type == k->type && k->type == GGML_TYPE_F16 && iqk_amx_idx_enabled() &&
+        q->ne[0] % 32 == 0 && q->ne[0] <= 512 && q->ne[1] <= 32 && 32 % q->ne[1] == 0) {
+        const int nh = q->ne[1], D = q->ne[0], nb = k->ne[1], TT = 32 / nh;
+        if (ith == 0) iqk_amx_idx_prepare(nb, D);
+        barrier(barrier_data);
+        iqk_amx_idx_pack(k->data, k->nb[1], nb, D, ith, nth);
+        barrier(barrier_data);
+        thread_local std::vector<float> bs, scc, vals;
+        bs.resize((size_t) TT * nb); scc.resize(n_kv); vals.resize(n_kv);
+        const int ngroups = (int) ((q->ne[2] + TT - 1) / TT);
+        for (int g = ith; g < ngroups; g += nth) {
+            const int t0 = g * TT, nt = std::min(TT, (int) q->ne[2] - t0);
+            iqk_amx_idx_scores(q->data, q->nb[1], q->nb[2], nh, (const float *) w->data, w->nb[1], t0, nt, D, nb, bs.data(), nb);
+            for (int tt = 0; tt < nt; ++tt) {
+                const int iq = t0 + tt;
+                const float * score = bs.data() + (size_t) tt * nb;
+                float * sc = scc.data();
+                iqk_indexer_mask_row(m, iq, 0, n_kv, sc);
+                if (c) {
+                    auto idx = (const int32_t *) c->data;
+                    for (int j = 0; j < n_kv; ++j) sc[j] += score[idx[j]];
+                } else {
+                    for (int j = 0; j < n_kv; ++j) sc[j] += score[j];
+                }
+                std::memcpy(vals.data(), sc, n_kv * sizeof(float));
+                std::nth_element(vals.data(), vals.data() + n_top_k - 1, vals.data() + n_kv, std::greater<float>());
+                const float thr = vals[n_top_k - 1];
+                auto out = (int32_t *)((char *)dst->data + dst->nb[1]*iq);
+                int n = 0;
+                for (int j = 0; j < n_kv; ++j) if (sc[j] > thr) out[n++] = j;
+                for (int j = 0; j < n_kv && n < n_top_k; ++j) if (sc[j] == thr) out[n++] = j;
+                for (; n < n_top_k; ++n) out[n] = 0;
+            }
+        }
+        return true;
     }
 
     auto work = work_all + ith*work_size;
