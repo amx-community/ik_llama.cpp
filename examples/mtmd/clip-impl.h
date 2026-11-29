@@ -33,6 +33,7 @@
 #define KEY_IMAGE_SIZE          "clip.vision.image_size"
 #define KEY_IMAGE_MIN_PIXELS    "clip.vision.image_min_pixels"
 #define KEY_IMAGE_MAX_PIXELS    "clip.vision.image_max_pixels"
+#define KEY_SWIGLU_CLAMP        "clip.vision.swiglu_clamp"
 #define KEY_PREPROC_IMAGE_SIZE  "clip.vision.preproc_image_size"
 #define KEY_PATCH_SIZE          "clip.vision.patch_size"
 #define KEY_IMAGE_MEAN          "clip.vision.image_mean"
@@ -143,6 +144,8 @@
 #define TN_MM_POST_FC_NORM "mm.post_fc_norm.%s"
 #define TN_MM_H_TO_4H      "mm.up.%s"
 #define TN_MM_GATE         "mm.gate.%s"
+#define TN_MM_UP           "mm.up.%s"            // glm5v
+#define TN_MM_DOWN         "mm.down.%s"          // glm5v
 #define TN_MM_4H_TO_H      "mm.down.%s"
 #define TN_TOK_BOI         "v.boi"
 #define TN_TOK_EOI         "v.eoi"
@@ -175,6 +178,7 @@ enum projector_type {
     PROJECTOR_TYPE_GLM_EDGE,
     PROJECTOR_TYPE_QWEN2VL,
     PROJECTOR_TYPE_QWEN3VL,
+    PROJECTOR_TYPE_GLM5V,
     PROJECTOR_TYPE_LING3VL,
     PROJECTOR_TYPE_GEMMA3,
     PROJECTOR_TYPE_GEMMA4V,
@@ -214,6 +218,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_QWEN2VL,   "qwen2vl_merger"},
     { PROJECTOR_TYPE_QWEN25VL,  "qwen2.5vl_merger"},
     { PROJECTOR_TYPE_QWEN3VL,   "qwen3vl_merger"},
+    { PROJECTOR_TYPE_GLM5V,     "glm5v"},
     { PROJECTOR_TYPE_LING3VL,   "ling3vl"},
     { PROJECTOR_TYPE_GEMMA3,    "gemma3"},
     { PROJECTOR_TYPE_GEMMA4V,   "gemma4v"},
