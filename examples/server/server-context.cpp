@@ -1336,6 +1336,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     slot.oai_resp_fc_id.clear();
     slot.params.timings_per_token = json_value(data, "timings_per_token", false);
     slot.params.stream = json_value(data, "stream", false);
+    slot.params.return_progress = json_value(data, "return_progress", false);
     auto stream_opt = json_value(data, "stream_options", json::object());
     slot.params.include_usage = json_value(stream_opt, "include_usage", false);
     slot.params.cache_prompt = json_value(data, "cache_prompt", true);
@@ -2771,6 +2772,38 @@ void server_context::send_partial_response(server_slot& slot, completion_token_o
     if (slot.params.timings_per_token) {
         res->timings = slot.get_timings();
     }
+    queue_results.send(std::move(res));
+}
+
+// one prompt_progress chunk (llama.cpp format) after a decoded batch that carried this slot's prompt tokens.
+// processed counts the cache too: the first chunk of a cached prompt starts at cache, the last one equals total.
+void server_context::send_prompt_progress(server_slot& slot, int32_t processed) {
+    if (slot.task == nullptr) {
+        return;
+    }
+    auto res = std::make_unique<server_task_result_cmpl_partial>();
+    res->final_result = false;
+    res->id = slot.id_task;
+    res->id_multi = slot.id_multi;
+    res->index = slot.task->index;
+    res->error = false;
+    res->stream = slot.params.stream;
+    res->oaicompat = slot.params.oaicompat;
+    res->oaicompat_model = slot.task->params.oaicompat_model;
+    res->oaicompat_cmpl_id = slot.params.oaicompat_cmpl_id;
+    res->n_decoded = 0;
+    res->n_prompt_tokens = slot.n_prompt_tokens;
+    res->data = json{
+        {"content",    ""},
+        {"stop",       false},
+        {"id_slot",    slot.id},
+        {"multimodal", false}
+    };
+    res->is_progress = true;
+    res->progress_total = slot.n_prompt_tokens;
+    res->progress_cache = slot.n_prompt_tokens_cache;
+    res->progress_processed = processed;
+    res->progress_time_ms = (ggml_time_us() - slot.t_start_process_prompt) / 1000;
     queue_results.send(std::move(res));
 }
 
@@ -5342,6 +5375,16 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                 });
 
             continue; // continue loop of n_batch
+        }
+
+        // prompt_progress for chat streams that asked for it (return_progress)
+        for (auto & slot : slots) {
+            if (slot.task == nullptr || !slot.params.stream || !slot.params.return_progress ||
+                slot.params.oaicompat != OAICOMPAT_TYPE_CHAT || !server_slot_prompt_batch_overlaps(slot, i, i + n_tokens)) {
+                continue;
+            }
+            const int32_t not_yet = std::max(0, slot.prompt_batch_i1 - (i + n_tokens)); // prompt tokens of this slot still ahead in the batch
+            send_prompt_progress(slot, slot.n_past_prompt - not_yet);
         }
 
     if (server_speculative_uses_target_features(params_base.speculative)) {

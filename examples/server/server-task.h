@@ -63,6 +63,7 @@ struct slot_params {
     std::vector<std::string> antiprompt;
 
     bool timings_per_token = false;
+    bool return_progress = false; // prompt_progress chunks while the prompt is read (llama.cpp format)
     bool post_sampling_probs = false;
     json input_prefix;
     json input_suffix;
@@ -214,6 +215,13 @@ struct server_task_result {
 };
 
 struct server_task_result_cmpl_partial : server_task_result {
+    // prompt_progress (llama.cpp llama-server format: total / cache / processed / time_ms)
+    bool    is_progress        = false;
+    int32_t progress_total     = 0;
+    int32_t progress_cache     = 0;
+    int32_t progress_processed = 0;
+    int64_t progress_time_ms   = 0;
+
     bool anthropic_has_reasoning = false;
     bool anthropic_thinking_block_started = false;
     bool anthropic_text_block_started = false;
