@@ -3329,6 +3329,141 @@ template <typename Dequantizer> void set_functions(std::array<mul_mat_t, IQK_MAX
 
 } // namespace
 
+#ifdef HAVE_FANCY_SIMD
+// IQ3_S x Q8_K for 1..8 activation rows (decode): the grid through vpgatherdd, the signs applied to the activations,
+// the scales by packs + vpdpwssd. IK_IQ3S_GATHER=0 restores the generic kernel.
+static bool iq3s_gather_enabled() {
+    static const bool on = [] { const char * s = getenv("IK_IQ3S_GATHER"); return !s || atoi(s) != 0; }();
+    return on;
+}
+template <int nrc_y>
+static void mul_mat_iq3_s_q8_k_gather(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+    Q8<nrc_y, block_q8_K> q8(info);
+    const int nb = n / QK_K;
+    const __m512i off = _mm512_set1_epi32(256);
+    // packs_epi32(a, b) per 128-bit lane k: a[4k..4k+3], b[4k..4k+3]; a = chunk 2p (sub-blocks 4p, 4p+1), b = chunk 2p+1
+    alignas(64) static const int16_t k_perm[2][32] = {
+        {0,0,0,0,2,2,2,2, 0,0,0,0,2,2,2,2, 1,1,1,1,3,3,3,3, 1,1,1,1,3,3,3,3},
+        {4,4,4,4,6,6,6,6, 4,4,4,4,6,6,6,6, 5,5,5,5,7,7,7,7, 5,5,5,5,7,7,7,7},
+    };
+    const __m512i perm0 = _mm512_load_si512(k_perm[0]), perm1 = _mm512_load_si512(k_perm[1]);
+    for (int ix = 0; ix < nrc_x; ++ix) {
+        const block_iq3_s * x = (const block_iq3_s *)((const char *)vx + ix*bx);
+        __m512 acc[nrc_y];
+        for (int iy = 0; iy < nrc_y; ++iy) acc[iy] = _mm512_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            _mm_prefetch((const char *)(x + i) + 2048, _MM_HINT_T0);
+            _mm_prefetch((const char *)(x + i) + 2048 + 64, _MM_HINT_T0);
+            uint32_t sc; std::memcpy(&sc, x[i].scales, 4);
+            const uint64_t s8 = (_pdep_u64(sc, 0x0f0f0f0f0f0f0f0full) << 1) | 0x0101010101010101ull;   // nibble k -> byte k: 1 + 2 s
+            const __m512i s16 = _mm512_cvtepu8_epi16(_mm256_castsi128_si256(_mm_cvtsi64_si128((long long)s8)));
+            const __m512i sc0 = _mm512_permutexvar_epi16(perm0, s16), sc1 = _mm512_permutexvar_epi16(perm1, s16);
+            uint64_t qh; std::memcpy(&qh, x[i].qh, 8);
+            __m512i g[4]; __mmask64 sm[4];
+            for (int c = 0; c < 4; ++c) {
+                __m512i idx = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(x[i].qs + 16*c)));
+                idx = _mm512_mask_add_epi32(idx, (__mmask16)(qh >> (16*c)), idx, off);
+                g[c] = _mm512_i32gather_epi32(idx, (const void *)iq3s_grid, 4);
+                std::memcpy(&sm[c], x[i].signs + 8*c, 8);
+            }
+            const float d = GGML_FP16_TO_FP32(x[i].d);
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                __m512i p[4];
+                for (int c = 0; c < 4; ++c) {
+                    __m512i q = _mm512_loadu_si512((const void *)(q8.y[iy][i].qs + 64*c));
+                    q = _mm512_mask_sub_epi8(q, sm[c], _mm512_setzero_si512(), q);
+                    p[c] = _mm512_dpbusd_epi32(_mm512_setzero_si512(), g[c], q);
+                }
+                __m512i sumi = _mm512_dpwssd_epi32(_mm512_setzero_si512(), _mm512_packs_epi32(p[0], p[1]), sc0);
+                sumi = _mm512_dpwssd_epi32(sumi, _mm512_packs_epi32(p[2], p[3]), sc1);
+                acc[iy] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sumi), _mm512_set1_ps(d * q8.scale(iy, i)), acc[iy]);
+            }
+        }
+        for (int iy = 0; iy < nrc_y; ++iy) info.store(ix, iy, _mm512_reduce_add_ps(acc[iy]));
+    }
+}
+#endif
+
+#ifdef HAVE_FANCY_SIMD
+// IQ3_XXS x Q8_K for 1..8 activation rows (decode), as the IQ3_S kernel above; the 7-bit sign indices with their
+// computed parity bit become a byte mask. IK_IQ3XXS_GATHER=0 restores the generic kernel.
+static bool iq3xxs_gather_enabled() {
+    static const bool on = [] { const char * s = getenv("IK_IQ3XXS_GATHER"); return !s || atoi(s) != 0; }();
+    return on;
+}
+// 7-bit sign indices of two 32-weight sub-blocks (28 bits each) -> 64-bit sign mask: byte = 7 bits + odd-parity bit 7
+static inline uint64_t iq3xxs_signs(uint32_t a0, uint32_t a1) {
+    const uint64_t v = (uint64_t)(a0 & 0x0fffffffu) | ((uint64_t)(a1 & 0x0fffffffu) << 28);
+    uint64_t x = _pdep_u64(v, 0x7f7f7f7f7f7f7f7full);
+    uint64_t q = x ^ (x >> 4); q ^= q >> 2; q ^= q >> 1;
+    return x | ((q & 0x0101010101010101ull) << 7);
+}
+template <int nrc_y>
+static void mul_mat_iq3_xxs_q8_k_gather(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+    Q8<nrc_y, block_q8_K> q8(info);
+    const int nb = n / QK_K;
+    // packs_epi32(a, b) per 128-bit lane k: a[4k..4k+3], b[4k..4k+3]; a = chunk 2p (sub-blocks 4p, 4p+1), b = chunk 2p+1
+    alignas(64) static const int16_t k_perm[2][32] = {
+        {0,0,0,0,2,2,2,2, 0,0,0,0,2,2,2,2, 1,1,1,1,3,3,3,3, 1,1,1,1,3,3,3,3},
+        {4,4,4,4,6,6,6,6, 4,4,4,4,6,6,6,6, 5,5,5,5,7,7,7,7, 5,5,5,5,7,7,7,7},
+    };
+    const __m512i perm0 = _mm512_load_si512(k_perm[0]), perm1 = _mm512_load_si512(k_perm[1]);
+    for (int ix = 0; ix < nrc_x; ++ix) {
+        const block_iq3_xxs * x = (const block_iq3_xxs *)((const char *)vx + ix*bx);
+        __m512 acc[nrc_y];
+        for (int iy = 0; iy < nrc_y; ++iy) acc[iy] = _mm512_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            _mm_prefetch((const char *)(x + i) + 2048, _MM_HINT_T0);
+            _mm_prefetch((const char *)(x + i) + 2048 + 64, _MM_HINT_T0);
+            const __m256i a8 = _mm256_loadu_si256((const __m256i *)(x[i].qs + QK_K/4));
+            // scales: int16 lane k = 2 s_k + 1 (lanes 8..31 unused by the permutations)
+            const __m512i s16 = _mm512_castsi256_si512(_mm256_castsi128_si256(_mm256_cvtepi32_epi16(
+                    _mm256_or_si256(_mm256_slli_epi32(_mm256_srli_epi32(a8, 28), 1), _mm256_set1_epi32(1)))));
+            const __m512i sc0 = _mm512_permutexvar_epi16(perm0, s16), sc1 = _mm512_permutexvar_epi16(perm1, s16);
+            __m512i g[4]; __mmask64 sm[4];
+#ifdef __AVX512VPOPCNTDQ__
+            {   // signs: lane 4w+l = 7-bit index l of word w, | odd-parity bit 7; bytes in weight order
+                const __m512i a16 = _mm512_castsi256_si512(a8);
+                const __m512i m127 = _mm512_set1_epi32(127), one = _mm512_set1_epi32(1);
+                const __m512i shv = _mm512_setr_epi32(0, 7, 14, 21, 0, 7, 14, 21, 0, 7, 14, 21, 0, 7, 14, 21);
+                const __m512i i0 = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+                const __m512i i1 = _mm512_setr_epi32(4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7);
+                __m512i b0 = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi32(i0, a16), shv), m127);
+                __m512i b1 = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi32(i1, a16), shv), m127);
+                b0 = _mm512_or_si512(b0, _mm512_slli_epi32(_mm512_and_si512(_mm512_popcnt_epi32(b0), one), 7));
+                b1 = _mm512_or_si512(b1, _mm512_slli_epi32(_mm512_and_si512(_mm512_popcnt_epi32(b1), one), 7));
+                const __m128i g0 = _mm512_cvtepi32_epi8(b0), g1 = _mm512_cvtepi32_epi8(b1);
+                sm[0] = (__mmask64)_mm_cvtsi128_si64(g0); sm[1] = (__mmask64)_mm_extract_epi64(g0, 1);
+                sm[2] = (__mmask64)_mm_cvtsi128_si64(g1); sm[3] = (__mmask64)_mm_extract_epi64(g1, 1);
+            }
+#else
+            {
+                uint32_t aux[8]; std::memcpy(aux, x[i].qs + QK_K/4, 32);
+                for (int c = 0; c < 4; ++c) sm[c] = (__mmask64)iq3xxs_signs(aux[2*c], aux[2*c+1]);
+            }
+#endif
+            for (int c = 0; c < 4; ++c) {
+                const __m512i idx = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(x[i].qs + 16*c)));
+                g[c] = _mm512_i32gather_epi32(idx, (const void *)iq3xxs_grid, 4);
+            }
+            const float d = 0.25f * GGML_FP16_TO_FP32(x[i].d);
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                __m512i p[4];
+                for (int c = 0; c < 4; ++c) {
+                    __m512i q = _mm512_loadu_si512((const void *)(q8.y[iy][i].qs + 64*c));
+                    q = _mm512_mask_sub_epi8(q, sm[c], _mm512_setzero_si512(), q);
+                    p[c] = _mm512_dpbusd_epi32(_mm512_setzero_si512(), g[c], q);
+                }
+                __m512i sumi = _mm512_dpwssd_epi32(_mm512_setzero_si512(), _mm512_packs_epi32(p[0], p[1]), sc0);
+                sumi = _mm512_dpwssd_epi32(sumi, _mm512_packs_epi32(p[2], p[3]), sc1);
+                acc[iy] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sumi), _mm512_set1_ps(d * q8.scale(iy, i)), acc[iy]);
+            }
+        }
+        for (int iy = 0; iy < nrc_y; ++iy) info.store(ix, iy, _mm512_reduce_add_ps(acc[iy]));
+    }
+}
+#endif
+
 bool iqk_set_kernels_iquants(int ne00, int typeA, int typeB, std::array<mul_mat_t, IQK_MAX_NY>& kernels, mul_mat_t& func16) {
 
     if (ne00%QK_K != 0) return false;
@@ -3404,9 +3539,15 @@ bool iqk_set_kernels_iquants(int ne00, int typeA, int typeB, std::array<mul_mat_
             break;
         case GGML_TYPE_IQ3_XXS:
             set_functions<DequantizerIQ3XXS>(kernels);
+#ifdef HAVE_FANCY_SIMD
+            if (iq3xxs_gather_enabled()) { IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_iq3_xxs_q8_k_gather, kernels); }
+#endif
             break;
         case GGML_TYPE_IQ3_S:
             set_functions<DequantizerIQ3S>(kernels);
+#ifdef HAVE_FANCY_SIMD
+            if (iq3s_gather_enabled()) { IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_iq3_s_q8_k_gather, kernels); }
+#endif
             break;
         case GGML_TYPE_IQ2_XXS_R4:
             IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_iq2_xxs_r4_q8_k, kernels);
