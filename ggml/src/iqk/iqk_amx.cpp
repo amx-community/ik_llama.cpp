@@ -1303,6 +1303,111 @@ extern "C" bool iqk_amx_flash_attn(bool kv_bf16, int Dk, int Dv, int neq1, int n
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// INDEXER_TOPK block scores on AMX (IK_AMX_TOPK=1): score[t][b] = sum_h w[t][h] * relu(q[t][h] . k[b]) for a group of
+// 32 / n_head tokens (32 rows of q = tokens x indexer heads). The pooled keys (f16) are packed once per call into
+// B tiles shared by all threads (thread 0 sizes the buffer, all threads pack, then a barrier).
+
+namespace {
+uint16_t * g_ibuf = nullptr;
+size_t g_ibuf_size = 0;
+}
+
+extern "C" bool iqk_amx_idx_enabled(void) {
+    static int v = -1;
+    if (v < 0) { const char * e = getenv("IK_AMX_TOPK"); v = e && atoi(e) > 0 && iqk_amx_enabled() ? 1 : 0; }
+    return v == 1;
+}
+
+extern "C" void iqk_amx_idx_prepare(int nb, int D) {
+    size_t need = (size_t) ((nb + 31) / 32 * 32) * D;
+    if (need > g_ibuf_size) {
+        free(g_ibuf);
+        g_ibuf = (uint16_t *) aligned_alloc(64, need * 2);
+        g_ibuf_size = need;
+    }
+}
+
+// B tile (column tile ct of 16 keys, k block kb of 32 dims) at ((ct * kblk) + kb) * 512
+extern "C" void iqk_amx_idx_pack(const void * k, long k_nb1, int nb, int D, int ith, int nth) {
+    const int kblk = D / 32, nt = (nb + 31) / 32 * 2;
+    const int t0 = nt * ith / nth, t1 = nt * (ith + 1) / nth;
+    for (int ct = t0; ct < t1; ++ct) {
+        for (int kb = 0; kb < kblk; ++kb) {
+            __m512i rr[16];
+            for (int i = 0; i < 16; ++i) {
+                int b = ct * 16 + i;
+                rr[i] = b < nb ? load32_bf16((const char *) k + (long) b * k_nb1 + kb * 64, false) : _mm512_setzero_si512();
+            }
+            transpose16(rr);
+            uint16_t * tile = g_ibuf + ((size_t) ct * kblk + kb) * 512;
+            for (int p = 0; p < 16; ++p) _mm512_store_si512((__m512i *) (tile + p * 32), rr[p]);
+        }
+    }
+}
+
+// tokens [t0, t0 + nt), nt <= 32 / nh; out row tt = scores of token t0 + tt over nb keys (row stride out_stride floats)
+extern "C" void iqk_amx_idx_scores(const void * q, long q_nb1, long q_nb2, int nh, const float * w, long w_nb1,
+                                   int t0, int nt, int D, int nb, float * out, long out_stride) {
+    const int kblk = D / 32;
+    alignas(64) uint16_t a[2 * 4 * 512 * 4];  // 2 row tiles x up to 16 k blocks (D <= 512)
+    alignas(64) float c[32 * 32];
+    for (int r = 0; r < 32; ++r) {
+        const int tt = r / nh, h = r % nh;
+        for (int kb = 0; kb < kblk; ++kb) {
+            uint16_t * dst = a + ((size_t) ((r / 16) * kblk + kb)) * 512 + (r % 16) * 32;
+            if (tt < nt) {
+                const float * src = (const float *) ((const char *) q + (long) (t0 + tt) * q_nb2 + (long) h * q_nb1) + kb * 32;
+                _mm512_store_si512((__m512i *) dst, (__m512i) _mm512_cvtne2ps_pbh(_mm512_loadu_ps(src + 16), _mm512_loadu_ps(src)));
+            } else {
+                _mm512_store_si512((__m512i *) dst, _mm512_setzero_si512());
+            }
+        }
+    }
+    float wt[32];
+    for (int tt = 0; tt < nt; ++tt) for (int h = 0; h < nh; ++h) wt[tt * nh + h] = ((const float *) ((const char *) w + (long) (t0 + tt) * w_nb1))[h];
+    tile_config_load();
+    const uint16_t * a0 = a, * a1 = a + (size_t) kblk * 512;
+    const __m512 zero = _mm512_setzero_ps();
+    for (int cp = 0; cp < (nb + 31) / 32; ++cp) {
+        const uint16_t * b0 = g_ibuf + (size_t) (2 * cp) * kblk * 512;
+        const uint16_t * b1 = b0 + (size_t) kblk * 512;
+        _tile_zero(0); _tile_zero(1); _tile_zero(2); _tile_zero(3);
+        for (int kb = 0; kb < kblk; ++kb) {
+            _tile_loadd(4, a0 + kb * 512, 64);
+            _tile_loadd(5, a1 + kb * 512, 64);
+            _tile_loadd(6, b0 + kb * 512, 64);
+            _tile_loadd(7, b1 + kb * 512, 64);
+            _tile_dpbf16ps(0, 4, 6);
+            _tile_dpbf16ps(1, 4, 7);
+            _tile_dpbf16ps(2, 5, 6);
+            _tile_dpbf16ps(3, 5, 7);
+        }
+        _tile_stored(0, c, 128);
+        _tile_stored(1, c + 16, 128);
+        _tile_stored(2, c + 16 * 32, 128);
+        _tile_stored(3, c + 16 * 32 + 16, 128);
+        const int nv = nb - 32 * cp < 32 ? nb - 32 * cp : 32;
+        for (int tt = 0; tt < nt; ++tt) {
+            __m512 s0 = zero, s1 = zero;
+            for (int h = 0; h < nh; ++h) {
+                const float * cr = c + (tt * nh + h) * 32;
+                const __m512 vw = _mm512_set1_ps(wt[tt * nh + h]);
+                s0 = _mm512_fmadd_ps(vw, _mm512_max_ps(zero, _mm512_load_ps(cr)), s0);
+                s1 = _mm512_fmadd_ps(vw, _mm512_max_ps(zero, _mm512_load_ps(cr + 16)), s1);
+            }
+            float * o = out + (long) tt * out_stride + 32 * cp;
+            if (nv == 32) { _mm512_storeu_ps(o, s0); _mm512_storeu_ps(o + 16, s1); }
+            else {
+                alignas(64) float t2[32];
+                _mm512_store_ps(t2, s0); _mm512_store_ps(t2 + 16, s1);
+                memcpy(o, t2, nv * 4);
+            }
+        }
+    }
+    _tile_release();
+}
+
 #else  // no AMX at compile time
 
 extern "C" bool iqk_amx_enabled(void) { return false; }
@@ -1324,5 +1429,10 @@ extern "C" void iqk_amx_moe_ref(int, int, const int64_t *, const void *, long, l
 extern "C" int iqk_amx_fa_min_rows(void) { return 0; }
 extern "C" bool iqk_amx_flash_attn(bool, int, int, int, int, int, int, long, long, long, long, long, long, long,
         const void *, const void *, const void *, const void *, const int32_t *, long, long, float, float *, long, int, int, int) { return false; }
+
+extern "C" bool iqk_amx_idx_enabled(void) { return false; }
+extern "C" void iqk_amx_idx_prepare(int, int) {}
+extern "C" void iqk_amx_idx_pack(const void *, long, int, int, int, int) {}
+extern "C" void iqk_amx_idx_scores(const void *, long, long, int, const float *, long, int, int, int, int, float *, long) {}
 
 #endif

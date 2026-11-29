@@ -74,6 +74,13 @@ bool iqk_amx_flash_attn(bool kv_bf16, int Dk, int Dv, int neq1, int neq2, int ne
         float scale, float * qkv, long nb1, int ne1, int ith, int nth);
 
 
+// INDEXER_TOPK block scores on AMX (IK_AMX_TOPK=1): prepare (thread 0) -> barrier -> pack (all) -> barrier -> scores
+bool iqk_amx_idx_enabled(void);
+void iqk_amx_idx_prepare(int nb, int D);
+void iqk_amx_idx_pack(const void * k, long k_nb1, int nb, int D, int ith, int nth);
+void iqk_amx_idx_scores(const void * q, long q_nb1, long q_nb2, int nh, const float * w, long w_nb1,
+                        int t0, int nt, int D, int nb, float * out, long out_stride);
+
 #ifdef __cplusplus
 }
 #endif
