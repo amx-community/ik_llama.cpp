@@ -54,14 +54,81 @@ static bool server_speculative_multimodal_supported(const common_params_speculat
 // Slots and the prompt cache can share a file, it is removed with its last entry.
 #include <cstdio>
 #include <filesystem>
+#include <mutex>
+#include <thread>
+
+// Pool of context-checkpoint buffers. A fresh ~113 MiB std::vector (the recurrent state of a hybrid model) costs 75-80 ms
+// of page faults and zero fill, the copy into it 11-14 ms (Xeon Gold 5412U); the prompt-end checkpoint is on the
+// critical path of every turn. Freed buffers are kept (at most kMaxFree), and after each take a background thread prepares the next one.
+// IK_CKPT_POOL=0 restores plain allocation.
+struct ckpt_buffer_pool {
+    static constexpr size_t kMaxFree = 2;
+    std::mutex m;
+    std::vector<std::vector<uint8_t>> free_bufs;
+    std::thread filler;
+    size_t last_size = 0;
+
+    static bool enabled() {
+        static int v = -1;
+        if (v < 0) { const char * e = getenv("IK_CKPT_POOL"); v = e ? atoi(e) : 1; }
+        return v > 0;
+    }
+    // room for the state growing with the cached tokens (+0.3 MiB over 40K tokens on the model above)
+    static size_t with_headroom(size_t n) { return n + n / 16; }
+
+    void put(std::vector<uint8_t> && v) {
+        if (!enabled() || v.capacity() == 0) return;
+        std::lock_guard<std::mutex> lock(m);
+        if (free_bufs.size() < kMaxFree) free_bufs.push_back(std::move(v));
+    }
+    // a buffer of exactly n bytes, contents unspecified (the caller overwrites all of it)
+    void take(std::vector<uint8_t> & out, size_t n) {
+        if (!enabled()) { out.resize(n); return; }
+        {
+            std::lock_guard<std::mutex> lock(m);
+            last_size = n;
+            for (size_t i = 0; i < free_bufs.size(); ++i) {
+                if (free_bufs[i].capacity() >= n) {
+                    out.swap(free_bufs[i]);
+                    free_bufs.erase(free_bufs.begin() + i);
+                    break;
+                }
+            }
+        }
+        if (out.capacity() < n) {
+            std::vector<uint8_t>().swap(out);
+            out.reserve(with_headroom(n));
+        }
+        out.resize(n);
+        refill();
+    }
+    void refill() {
+        if (filler.joinable()) filler.join();
+        {
+            std::lock_guard<std::mutex> lock(m);
+            if (!free_bufs.empty() || last_size == 0) return;
+        }
+        const size_t n = last_size;
+        filler = std::thread([this, n] {
+            std::vector<uint8_t> v;
+            v.reserve(with_headroom(n));
+            v.resize(n);
+            put(std::move(v));
+        });
+    }
+    ~ckpt_buffer_pool() { if (filler.joinable()) filler.join(); }
+};
+static ckpt_buffer_pool g_ckpt_pool;
 
 static std::list<server_prompt_checkpoint>::iterator drop_checkpoint_entry(
         std::list<server_prompt_checkpoint> & ckpts,
         std::list<server_prompt_checkpoint>::iterator it) {
+    g_ckpt_pool.put(std::move(it->data));
     return ckpts.erase(it);
 }
 
 static void clear_checkpoints_and_spill(std::list<server_prompt_checkpoint> & ckpts) {
+    for (auto & c : ckpts) g_ckpt_pool.put(std::move(c.data));
     ckpts.clear();
 }
 
@@ -71,7 +138,7 @@ static void server_prompt_checkpoint_update(server_prompt_checkpoint & ckpt, lla
     ckpt.n_tokens = n_tokens;
 
     const size_t checkpoint_size = llama_state_seq_get_size(ctx, id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-    ckpt.data.resize(checkpoint_size);
+    g_ckpt_pool.take(ckpt.data, checkpoint_size);
 
     const size_t n = llama_state_seq_get_data(ctx, ckpt.data.data(), ckpt.data.size(), id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
     if (n != checkpoint_size) {
