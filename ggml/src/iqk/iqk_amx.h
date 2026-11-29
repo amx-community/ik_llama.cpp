@@ -64,6 +64,16 @@ void iqk_amx_moe_ref(int type, int n_as, const int64_t * counts, const void * ro
                      float * dst, size_t nb1, size_t nb2, int ith, int nth);
 
 
+// prompt-processing flash attention on AMX (see iqk_amx.cpp). iqk_amx_fa_min_rows: 0 = off (IK_AMX_FA unset or AMX off)
+int iqk_amx_fa_min_rows(void);
+// all threads; returns false when not handled. idx (optional): [idx_ne0 x neq1] cell indices per query, -1 = unused
+bool iqk_amx_flash_attn(bool kv_bf16, int Dk, int Dv, int neq1, int neq2, int nek1, int nek2,
+        long stride_q, long nbq2, long stride_k, long nbk2, long stride_v, long nbv2, long stride_m,
+        const void * q, const void * k, const void * v, const void * mask,
+        const int32_t * idx, long idx_ne0, long idx_nb1,
+        float scale, float * qkv, long nb1, int ne1, int ith, int nth);
+
+
 #ifdef __cplusplus
 }
 #endif

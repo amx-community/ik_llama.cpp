@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 //
 
+#include "iqk_amx.h"
 #include "iqk_config.h"
 #include "iqk_mul_mat.h"
 #include "iqk_flash_impl.h"
@@ -354,6 +355,20 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     auto pos_k = dst->src[8];
     auto w = dst->src[9];
     if (rs && (Dk != 128 || Dv != 128)) return false;
+
+    // AMX-BF16 flash attention for prompt processing (IK_AMX_FA), see iqk_amx.cpp
+    // the mask can be null when an index of visible cells replaces it (qwen4exp QSA: ggml_indexer_mask_to_index)
+    if (int amx_min = iqk_amx_fa_min_rows(); amx_min > 0 && neq1 >= amx_min && !rs && neq3 == 1 && nek3 == 1 && nev3 == 1 &&
+        (mask || (indexer && indexer->type == GGML_TYPE_I32 && indexer->ne[0] < nek1)) &&
+        !sinks && softcap == 0.0f && Dk % 32 == 0 && Dv % 32 == 0 && nek2 == nev2 && neq2 % nek2 == 0 &&
+        ((int_type_k_in == GGML_TYPE_F16 && int_type_v == GGML_TYPE_F16) ||
+         (int_type_k_in == GGML_TYPE_BF16 && int_type_v == GGML_TYPE_BF16))) {
+        const bool use_idx = indexer && indexer->type == GGML_TYPE_I32 && indexer->ne[0] < nek1;
+        if (iqk_amx_flash_attn(int_type_k_in == GGML_TYPE_BF16, Dk, Dv, neq1, neq2, nek1, nek2,
+                stride_q, nbq2, stride_k, nbk2, stride_v, nbv2, stride_m, q, k, v, mask,
+                use_idx ? (const int32_t *) indexer->data : nullptr, use_idx ? (long) indexer->ne[0] : 0,
+                use_idx ? (long) indexer->nb[1] : 0, scale, qkv, nb1, ne1, ith, nth)) return true;
+    }
 
     if (indexer && indexer->type == GGML_TYPE_I32) {
         // an unsupported K/V type must reach the abort below, as without the indexer, not the generic indexer path
