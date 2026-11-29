@@ -986,6 +986,323 @@ inline void transpose16(__m512i * r) {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------------------------------------------
+// Flash attention for prompt processing on AMX-BF16 (IK_AMX_FA=1). A work item is TQ consecutive queries with all
+// their heads. Its cells are the union over its queries of the cells with a finite mask entry, taken from the index
+// tensor of a sparse (QSA) layer when there is one, else by scanning the mask rows; every query keeps its own mask
+// over the union, so a cell selected by one query stays at -inf for the others. Per KV head the union is processed in
+// chunks of kFaChunk cells: K and V of the chunk are read from the cache and packed into B tiles, S = Q K^T (AMX),
+// masked online softmax in fp32 (AVX-512), O += P V (AMX) with O in an fp32 buffer. Rows are (query, head of the KV
+// group): R = TQ * G. K/V f16 or bf16, f16 mask, Dk and Dv multiples of 32, no sinks or softcap.
+
+namespace {
+
+constexpr int kFaChunk = 256;
+
+// 32 consecutive K/V values (f16 or bf16) -> 32 bf16 in order
+inline __m512i load32_bf16(const char * p, bool bf16) {
+    if (bf16) return _mm512_loadu_si512((const __m512i *) p);
+    __m512 lo = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) p));
+    __m512 hi = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) p + 1));
+    return (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
+}
+inline __m512 load16_f32(const char * p, bool bf16) {
+    __m256i h = _mm256_loadu_si256((const __m256i *) p);
+    return bf16 ? _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(h), 16)) : _mm512_cvtph_ps(h);
+}
+inline float f16_to_f32(uint16_t h) { return _cvtsh_ss(h); }
+
+struct FaBuffers {
+    std::vector<uint32_t> mark;   // per cell: stamp of the last work item that added it to its union
+    std::vector<int32_t>  pos;    // per cell: its position in the current union
+    std::vector<int32_t>  cells;  // the union
+    std::vector<float>    mrow;   // TQ x Upad mask over the union
+    uint16_t * q = nullptr; uint16_t * k = nullptr; uint16_t * v = nullptr; uint16_t * p = nullptr;
+    float * s = nullptr; float * o = nullptr; float * m = nullptr; float * l = nullptr;
+    size_t q_n = 0, o_n = 0; size_t kv_n = 0;
+    uint32_t stamp = 0;
+};
+thread_local FaBuffers t_fa;
+
+template <typename T> void fa_grow(T *& ptr, size_t & have, size_t need) {
+    if (need <= have) return;
+    free(ptr);
+    ptr = (T *) aligned_alloc(64, (need * sizeof(T) + 63) / 64 * 64);
+    have = need;
+}
+
+}  // namespace
+
+extern "C" int iqk_amx_fa_min_rows(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("IK_AMX_FA");
+        v = (e && atoi(e) > 0 && iqk_amx_enabled()) ? (atoi(e) > 1 ? atoi(e) : 32) : 0;
+    }
+    return v;
+}
+
+extern "C" bool iqk_amx_flash_attn(bool kv_bf16, int Dk, int Dv, int neq1, int neq2, int nek1, int nek2,
+        long stride_q, long nbq2, long stride_k, long nbk2, long stride_v, long nbv2, long stride_m,
+        const void * q, const void * k, const void * v, const void * mask,
+        const int32_t * idx, long idx_ne0, long idx_nb1,
+        float scale, float * qkv, long nb1, int ne1, int ith, int nth) {
+    static int TQ = -1;
+    if (TQ < 0) { const char * e = getenv("IK_AMX_FA_TQ"); TQ = e ? atoi(e) : 16; if (TQ < 1) TQ = 16; }
+    const int G = neq2 / nek2;
+    const int R = TQ * G, Rpad = (R + 31) / 32 * 32;
+    const int kblkQ = Dk / 32, nd2 = Dv / 32;
+    const int ntiles = (neq1 + TQ - 1) / TQ;
+    const uint16_t * M = (const uint16_t *) mask;
+    const long m_stride = stride_m / 2;
+    const __m512i perm = interleave_perm();
+    const __m512 vinf = _mm512_set1_ps(-INFINITY);
+
+    FaBuffers & B = t_fa;
+    if ((long) B.mark.size() < nek1) { B.mark.assign(nek1, 0); B.pos.resize(nek1); B.stamp = 0; }
+    size_t qn = (size_t) Rpad * Dk, on = (size_t) Rpad * Dv;
+    fa_grow(B.q, B.q_n, qn);
+    if (on > B.o_n) {
+        size_t have = B.o_n;
+        fa_grow(B.o, have, on);
+        free(B.m); free(B.l); free(B.s); free(B.p);
+        B.m = (float *) aligned_alloc(64, Rpad * 4 + 64);
+        B.l = (float *) aligned_alloc(64, Rpad * 4 + 64);
+        B.s = (float *) aligned_alloc(64, (size_t) Rpad * kFaChunk * 4);
+        B.p = (uint16_t *) aligned_alloc(64, (size_t) Rpad * kFaChunk * 2);
+        B.o_n = on;
+    }
+    size_t kvn = (size_t) kFaChunk * (Dk > Dv ? Dk : Dv);
+    if (kvn > B.kv_n) {
+        free(B.k); free(B.v);
+        B.k = (uint16_t *) aligned_alloc(64, kvn * 2);
+        B.v = (uint16_t *) aligned_alloc(64, kvn * 2);
+        B.kv_n = kvn;
+    }
+
+    tile_config_load();
+
+    for (int it = ith; it < ntiles; it += nth) {
+        const int iq0 = it * TQ;
+        const int nq = neq1 - iq0 < TQ ? neq1 - iq0 : TQ;
+        // ---- union of the tile's cells
+        if (++B.stamp == 0) { std::fill(B.mark.begin(), B.mark.end(), 0); B.stamp = 1; }
+        const uint32_t st = B.stamp;
+        B.cells.clear();
+        if (idx) {
+            for (int qi = 0; qi < nq; ++qi) {
+                const int32_t * row = (const int32_t *) ((const char *) idx + (long) (iq0 + qi) * idx_nb1);
+                for (long j = 0; j < idx_ne0; ++j) {
+                    int c = row[j];
+                    if (c < 0 || c >= nek1) continue;
+                    if (B.mark[c] != st) { B.mark[c] = st; B.cells.push_back(c); }
+                }
+            }
+            std::sort(B.cells.begin(), B.cells.end());
+        } else {
+            const __m512i hinf = _mm512_set1_epi16((short) 0xFC00);
+            for (int c0 = 0; c0 < nek1; c0 += 32) {
+                uint32_t any = 0;
+                for (int qi = 0; qi < nq; ++qi) {
+                    const uint16_t * mr = M + (long) (iq0 + qi) * m_stride + c0;
+                    if (c0 + 32 <= nek1) {
+                        any |= ~(uint32_t) _mm512_cmpeq_epi16_mask(_mm512_loadu_si512((const __m512i *) mr), hinf);
+                    } else {
+                        for (int j = 0; j < nek1 - c0; ++j) if (mr[j] != 0xFC00) any |= 1u << j;
+                    }
+                }
+                while (any) { int j = __builtin_ctz(any); any &= any - 1; B.cells.push_back(c0 + j); }
+            }
+        }
+        const int U = (int) B.cells.size();
+        if (U == 0) {  // nothing visible: zero output, as the iqk path leaves it
+            for (int qi = 0; qi < nq; ++qi) for (int h = 0; h < neq2; ++h)
+                memset(qkv + ((long) (iq0 + qi) * ne1 + h) * nb1 / 4, 0, Dv * 4);
+            continue;
+        }
+        const int Upad = (U + kFaChunk - 1) / kFaChunk * kFaChunk;
+        for (int u = 0; u < U; ++u) B.pos[B.cells[u]] = u;
+        // ---- per-query mask over the union (-inf where the query did not select the cell)
+        B.mrow.resize((size_t) TQ * Upad);
+        float * mt = B.mrow.data();
+        for (size_t i = 0; i < (size_t) TQ * Upad; i += 16) _mm512_storeu_ps(mt + i, vinf);
+        for (int qi = 0; qi < nq; ++qi) {
+            const uint16_t * mr = M ? M + (long) (iq0 + qi) * m_stride : nullptr;
+            float * dst = mt + (size_t) qi * Upad;
+            if (idx) {
+                // without a mask the index already holds only the visible cells (ggml_indexer_mask_to_index)
+                const int32_t * row = (const int32_t *) ((const char *) idx + (long) (iq0 + qi) * idx_nb1);
+                for (long j = 0; j < idx_ne0; ++j) {
+                    int c = row[j];
+                    if (c < 0 || c >= nek1) continue;
+                    dst[B.pos[c]] = mr ? f16_to_f32(mr[c]) : 0.0f;
+                }
+            } else {
+                for (int u = 0; u < U; ++u) dst[u] = f16_to_f32(mr[B.cells[u]]);
+            }
+        }
+
+        for (int g = 0; g < nek2; ++g) {
+            // ---- Q rows of this KV group in A-tile order, bf16
+            for (int r = 0; r < Rpad; ++r) {
+                const int qi = r / G, h = r % G;
+                for (int kb = 0; kb < kblkQ; ++kb) {
+                    uint16_t * dst = B.q + ((size_t) ((r / 16) * kblkQ + kb)) * 512 + (r % 16) * 32;
+                    if (r < R && qi < nq) {
+                        const float * src = (const float *) ((const char *) q + (long) (iq0 + qi) * stride_q + (long) (g * G + h) * nbq2) + kb * 32;
+                        __m512i bf = (__m512i) _mm512_cvtne2ps_pbh(_mm512_loadu_ps(src + 16), _mm512_loadu_ps(src));
+                        _mm512_store_si512((__m512i *) dst, bf);
+                    } else {
+                        _mm512_store_si512((__m512i *) dst, _mm512_setzero_si512());
+                    }
+                }
+            }
+            for (int r = 0; r < Rpad; ++r) { B.m[r] = -INFINITY; B.l[r] = 0; }
+            memset(B.o, 0, (size_t) Rpad * Dv * 4);
+            const char * kh = (const char *) k + (long) g * nbk2;
+            const char * vh = (const char *) v + (long) g * nbv2;
+
+            for (int c0 = 0; c0 < U; c0 += kFaChunk) {
+                const int n = U - c0 < kFaChunk ? U - c0 : kFaChunk;
+                const int npad = (n + 31) / 32 * 32;
+                const int nt = npad / 16, ncb = npad / 32;
+                const int32_t * cl = B.cells.data() + c0;
+                // ---- K chunk -> B tiles for S: tile (column tile ct, k block kb) at ((ct * kblkQ) + kb) * 512
+                for (int ct = 0; ct < nt; ++ct) {
+                    for (int kb = 0; kb < kblkQ; ++kb) {
+                        __m512i rr[16];
+                        for (int i = 0; i < 16; ++i) {
+                            int c = ct * 16 + i;
+                            rr[i] = c < n ? load32_bf16(kh + (long) cl[c] * stride_k + kb * 32 * 2, kv_bf16) : _mm512_setzero_si512();
+                        }
+                        transpose16(rr);
+                        uint16_t * tile = B.k + ((size_t) ct * kblkQ + kb) * 512;
+                        for (int p = 0; p < 16; ++p) _mm512_store_si512((__m512i *) (tile + p * 32), rr[p]);
+                    }
+                }
+                // ---- V chunk -> B tiles for O: tile (dim tile dt, cell block cb) at (dt * ncb + cb) * 512
+                for (int cb = 0; cb < ncb; ++cb) {
+                    for (int pp = 0; pp < 16; ++pp) {
+                        int c_e = cb * 32 + 2 * pp, c_o = c_e + 1;
+                        const char * ve = c_e < n ? vh + (long) cl[c_e] * stride_v : nullptr;
+                        const char * vo = c_o < n ? vh + (long) cl[c_o] * stride_v : nullptr;
+                        for (int dt = 0; dt < Dv / 16; ++dt) {
+                            __m512 fe = ve ? load16_f32(ve + dt * 32, kv_bf16) : _mm512_setzero_ps();
+                            __m512 fo = vo ? load16_f32(vo + dt * 32, kv_bf16) : _mm512_setzero_ps();
+                            __m512i pr = _mm512_permutexvar_epi16(perm, (__m512i) _mm512_cvtne2ps_pbh(fo, fe));
+                            _mm512_store_si512((__m512i *) (B.v + ((size_t) dt * ncb + cb) * 512 + pp * 32), pr);
+                        }
+                    }
+                }
+                // ---- S = Q K^T, row stride kFaChunk floats
+                for (int rb = 0; rb < Rpad / 32; ++rb) {
+                    const uint16_t * a0 = B.q + (size_t) (2 * rb) * kblkQ * 512;
+                    const uint16_t * a1 = a0 + (size_t) kblkQ * 512;
+                    for (int cp = 0; cp < ncb; ++cp) {
+                        const uint16_t * b0 = B.k + (size_t) (2 * cp) * kblkQ * 512;
+                        const uint16_t * b1 = b0 + (size_t) kblkQ * 512;
+                        _tile_zero(0); _tile_zero(1); _tile_zero(2); _tile_zero(3);
+                        for (int kb = 0; kb < kblkQ; ++kb) {
+                            _tile_loadd(4, a0 + kb * 512, 64);
+                            _tile_loadd(5, a1 + kb * 512, 64);
+                            _tile_loadd(6, b0 + kb * 512, 64);
+                            _tile_loadd(7, b1 + kb * 512, 64);
+                            _tile_dpbf16ps(0, 4, 6);
+                            _tile_dpbf16ps(1, 4, 7);
+                            _tile_dpbf16ps(2, 5, 6);
+                            _tile_dpbf16ps(3, 5, 7);
+                        }
+                        float * s = B.s + (size_t) (32 * rb) * kFaChunk + 32 * cp;
+                        _tile_stored(0, s, kFaChunk * 4);
+                        _tile_stored(1, s + 16, kFaChunk * 4);
+                        _tile_stored(2, s + 16 * kFaChunk, kFaChunk * 4);
+                        _tile_stored(3, s + 16 * kFaChunk + 16, kFaChunk * 4);
+                    }
+                }
+                // ---- masked online softmax; P in A-tile order (row block of 16, cell block of 32)
+                const __m512 vs = _mm512_set1_ps(scale);
+                for (int r = 0; r < Rpad; ++r) {
+                    uint16_t * prow = B.p + (size_t) (r / 16) * ncb * 512 + (r % 16) * 32;
+                    const int qi = r / G;
+                    if (r >= R || qi >= nq) {
+                        for (int cb = 0; cb < ncb; ++cb) _mm512_store_si512((__m512i *) (prow + cb * 512), _mm512_setzero_si512());
+                        continue;
+                    }
+                    float * s = B.s + (size_t) r * kFaChunk;
+                    const float * mk = mt + (size_t) qi * Upad + c0;
+                    __m512 vmax = vinf;
+                    for (int j = 0; j < npad; j += 16) {
+                        __m512 x = _mm512_fmadd_ps(_mm512_load_ps(s + j), vs, _mm512_loadu_ps(mk + j));
+                        _mm512_store_ps(s + j, x);
+                        vmax = _mm512_max_ps(vmax, x);
+                    }
+                    const float cmax = _mm512_reduce_max_ps(vmax);
+                    const float mnew = cmax > B.m[r] ? cmax : B.m[r];
+                    if (mnew == -INFINITY) {
+                        for (int cb = 0; cb < ncb; ++cb) _mm512_store_si512((__m512i *) (prow + cb * 512), _mm512_setzero_si512());
+                        continue;
+                    }
+                    const __m512 vm = _mm512_set1_ps(mnew);
+                    __m512 vsum = _mm512_setzero_ps();
+                    for (int cb = 0; cb < ncb; ++cb) {
+                        __m512 e0 = fa_exp(_mm512_sub_ps(_mm512_load_ps(s + 32 * cb), vm));
+                        __m512 e1 = fa_exp(_mm512_sub_ps(_mm512_load_ps(s + 32 * cb + 16), vm));
+                        vsum = _mm512_add_ps(vsum, _mm512_add_ps(e0, e1));
+                        _mm512_store_si512((__m512i *) (prow + cb * 512), (__m512i) _mm512_cvtne2ps_pbh(e1, e0));
+                    }
+                    const float alpha = B.m[r] == -INFINITY ? 0.0f : expf(B.m[r] - mnew);
+                    B.l[r] = B.l[r] * alpha + _mm512_reduce_add_ps(vsum);
+                    B.m[r] = mnew;
+                    if (alpha != 1.0f) {
+                        float * orow = B.o + (size_t) r * Dv;
+                        const __m512 va = _mm512_set1_ps(alpha);
+                        for (int d = 0; d < Dv; d += 16) _mm512_store_ps(orow + d, _mm512_mul_ps(_mm512_load_ps(orow + d), va));
+                    }
+                }
+                // ---- O += P V
+                for (int rb = 0; rb < Rpad / 32; ++rb) {
+                    const uint16_t * a0 = B.p + (size_t) (2 * rb) * ncb * 512;
+                    const uint16_t * a1 = a0 + (size_t) ncb * 512;
+                    for (int d2 = 0; d2 < nd2; ++d2) {
+                        float * o = B.o + (size_t) (32 * rb) * Dv + 32 * d2;
+                        _tile_loadd(0, o, Dv * 4);
+                        _tile_loadd(1, o + 16, Dv * 4);
+                        _tile_loadd(2, o + 16 * Dv, Dv * 4);
+                        _tile_loadd(3, o + 16 * Dv + 16, Dv * 4);
+                        const uint16_t * b0 = B.v + (size_t) (2 * d2) * ncb * 512;
+                        const uint16_t * b1 = b0 + (size_t) ncb * 512;
+                        for (int cb = 0; cb < ncb; ++cb) {
+                            _tile_loadd(4, a0 + cb * 512, 64);
+                            _tile_loadd(5, a1 + cb * 512, 64);
+                            _tile_loadd(6, b0 + cb * 512, 64);
+                            _tile_loadd(7, b1 + cb * 512, 64);
+                            _tile_dpbf16ps(0, 4, 6);
+                            _tile_dpbf16ps(1, 4, 7);
+                            _tile_dpbf16ps(2, 5, 6);
+                            _tile_dpbf16ps(3, 5, 7);
+                        }
+                        _tile_stored(0, o, Dv * 4);
+                        _tile_stored(1, o + 16, Dv * 4);
+                        _tile_stored(2, o + 16 * Dv, Dv * 4);
+                        _tile_stored(3, o + 16 * Dv + 16, Dv * 4);
+                    }
+                }
+            }
+            // ---- normalize and write rows to dst: token stride ne1 * nb1 bytes, head stride nb1
+            for (int r = 0; r < R; ++r) {
+                const int qi = r / G, h = r % G;
+                if (qi >= nq) break;
+                float * dst = qkv + ((long) (iq0 + qi) * ne1 + g * G + h) * nb1 / 4;
+                const float * orow = B.o + (size_t) r * Dv;
+                const __m512 vn = _mm512_set1_ps(B.l[r] > 0 ? 1.0f / B.l[r] : 0.0f);
+                for (int d = 0; d < Dv; d += 16) _mm512_storeu_ps(dst + d, _mm512_mul_ps(_mm512_load_ps(orow + d), vn));
+            }
+        }
+    }
+    _tile_release();
+    return true;
+}
+
 #else  // no AMX at compile time
 
 extern "C" bool iqk_amx_enabled(void) { return false; }
@@ -1003,5 +1320,9 @@ extern "C" bool iqk_amx_moe_conv_supported(int, long, long) { return false; }
 extern "C" void iqk_amx_moe_set_src(int) {}
 extern "C" void iqk_amx_moe_set_limit(float) {}
 extern "C" void iqk_amx_moe_ref(int, int, const int64_t *, const void *, long, long, long, const char *, const char *, size_t, size_t, int, const char *, size_t, size_t, float *, size_t, size_t, int, int) {}
+
+extern "C" int iqk_amx_fa_min_rows(void) { return 0; }
+extern "C" bool iqk_amx_flash_attn(bool, int, int, int, int, int, int, long, long, long, long, long, long, long,
+        const void *, const void *, const void *, const void *, const int32_t *, long, long, float, float *, long, int, int, int) { return false; }
 
 #endif
