@@ -205,7 +205,8 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat_partial() {
             });
     };
     // We have to send an initial update to conform to openai behavior
-    if (first) {
+    // a prompt_progress chunk carries the same role delta, as in llama.cpp
+    if (first || is_progress) {
         add_delta({
             {"role", "assistant"},
             {"content", nullptr},
@@ -227,6 +228,15 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat_partial() {
 
         if (timings.prompt_n >= 0) {
             deltas[deltas.size() - 1].push_back({ "timings", timings.to_json() });
+        }
+
+        if (is_progress) {
+            deltas[deltas.size() - 1].push_back({ "prompt_progress", json {
+                {"total",     progress_total},
+                {"cache",     progress_cache},
+                {"processed", progress_processed},
+                {"time_ms",   progress_time_ms},
+            }});
         }
     }
 
