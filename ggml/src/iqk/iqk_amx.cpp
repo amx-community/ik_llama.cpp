@@ -987,7 +987,7 @@ inline void transpose16(__m512i * r) {
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------------------
-// Flash attention for prompt processing on AMX-BF16 (IK_AMX_FA=1). A work item is TQ consecutive queries with all
+// Flash attention for prompt processing on AMX-BF16 (on with AMX; IK_AMX_FA=0 disables). A work item is TQ consecutive queries with all
 // their heads. Its cells are the union over its queries of the cells with a finite mask entry, taken from the index
 // tensor of a sparse (QSA) layer when there is one, else by scanning the mask rows; every query keeps its own mask
 // over the union, so a cell selected by one query stays at -inf for the others. Per KV head the union is processed in
@@ -1037,7 +1037,8 @@ extern "C" int iqk_amx_fa_min_rows(void) {
     static int v = -1;
     if (v < 0) {
         const char * e = getenv("IK_AMX_FA");
-        v = (e && atoi(e) > 0 && iqk_amx_enabled()) ? (atoi(e) > 1 ? atoi(e) : 32) : 0;
+        const int n = e ? atoi(e) : 1;
+        v = (n > 0 && iqk_amx_enabled()) ? (n > 1 ? n : 32) : 0;
     }
     return v;
 }
@@ -1304,7 +1305,7 @@ extern "C" bool iqk_amx_flash_attn(bool kv_bf16, int Dk, int Dv, int neq1, int n
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// INDEXER_TOPK block scores on AMX (IK_AMX_TOPK=1): score[t][b] = sum_h w[t][h] * relu(q[t][h] . k[b]) for a group of
+// INDEXER_TOPK block scores on AMX (IK_AMX_TOPK=0 disables): score[t][b] = sum_h w[t][h] * relu(q[t][h] . k[b]) for a group of
 // 32 / n_head tokens (32 rows of q = tokens x indexer heads). The pooled keys (f16) are packed once per call into
 // B tiles shared by all threads (thread 0 sizes the buffer, all threads pack, then a barrier).
 
@@ -1315,7 +1316,7 @@ size_t g_ibuf_size = 0;
 
 extern "C" bool iqk_amx_idx_enabled(void) {
     static int v = -1;
-    if (v < 0) { const char * e = getenv("IK_AMX_TOPK"); v = e && atoi(e) > 0 && iqk_amx_enabled() ? 1 : 0; }
+    if (v < 0) { const char * e = getenv("IK_AMX_TOPK"); v = (!e || atoi(e) > 0) && iqk_amx_enabled() ? 1 : 0; }
     return v == 1;
 }
 
