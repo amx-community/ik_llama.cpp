@@ -1,3 +1,166 @@
+# amx-community/ik_llama.cpp — a CPU-first fork for Intel AMX
+
+This is a fork of [ikawrakow/ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) tuned for **CPU-only inference on
+Intel Xeon with AMX** (Advanced Matrix Extensions: Sapphire Rapids and newer). We run it in production on an
+**Intel Xeon Gold 5412U (Sapphire Rapids, 24 cores, AMX-BF16/INT8, one NUMA node), DDR5, no GPU**: MoE and dense chat
+models with MTP, a vision model and an embedding model, 24 threads.
+
+- **The code was written with Claude (Claude Code, Opus 5.5).** The maintainer of this fork directed the work, reviewed
+  it and tested every patch. We trust measurements more than a line-by-line review: each patch was checked by comparing
+  output bytes with the previous build and with upstream, by perplexity / KLD, and by speed on the machine above.
+- **Default branch `amx`** = upstream `main` + a short linear series of patches; `main` mirrors upstream. Each rebase onto
+  a newer upstream is tagged `amx-<date>-<upstream sha>`; the current base is upstream `e7742f52`
+  (tag `amx-2026-12-02-e7742f5`). **Branch `emb`** = `amx` + one patch for embedding servers.
+- **AMX switches on by itself** when the CPU has it and the Linux kernel grants the AMX tile state (`arch_prctl`);
+  otherwise the upstream kernels run. `IK_AMX=0` turns every AMX path off. AMX works in bf16 (activations and weights
+  rounded to bf16, fp32 accumulation), so the numbers are not upstream's bit for bit; the quality cost is measured below.
+- The other CPU changes either keep upstream's numbers bit for bit or are marked in the table, and each has a switch
+  back to the upstream code. On an AVX2 machine the fork computes the same bytes as upstream (checked on a Zen 3).
+- The upstream README follows below unchanged.
+
+## What the fork adds
+
+| Change | Switch | What it does |
+|---|---|---|
+| AMX-BF16 matrix multiplication | on with AMX; `IK_AMX=0` off; `IK_AMX_MIN_ROWS` (64) | prompt-sized MUL_MAT on AMX tiles: Q8_0 / Q8_0_R8 natively, other types through dequantized rows (`IK_AMX_DEQ=0` off); bf16 activations, fp32 accumulation over the whole K |
+| AMX-BF16 MoE | `IK_AMX_MOE_MIN` (32 rows per expert, 0 off) | MOE_FUSED_UP_GATE and MUL_MAT_ID (down) for experts with many rows in the ubatch; IQ3_S, IQ4_XS, Q6_K, Q4_0, Q5_0, IQ4_NL, Q4_K, Q5_K experts converted per work item (`IK_AMX_MOE_CONV=0` off) |
+| AMX dense up/gate | `IK_AMX_DENSE_UG=0` off | dense FUSED_UP_GATE through the MoE kernel as one expert |
+| AMX flash attention | on with AMX; `IK_AMX_FA=0` off (`=N`: at least N queries, default 32) | prompt-processing FLASH_ATTN_EXT with f16 / bf16 K/V on AMX tiles, also sparse QSA / DSA layers that pass an index of visible cells instead of a mask |
+| AMX indexer scores | on with AMX; `IK_AMX_TOPK=0` off | INDEXER_TOPK block scores of sparse-attention models on AMX tiles |
+| AMX quality reference | `IK_AMX_REF=1` | the same products in exact f32, for KLD checks (validated on Q8_0_R8 only, see known gaps) |
+| INDEXER_TOPK selection | `IK_TOPK_SORT=1` / `IK_TOPK_SERIAL=1` restore | threshold selection instead of partial_sort; with few queries a parallel radix select instead of thread 0 alone (same set up to ties) |
+| Masked-block skip in FA | `IK_FA_SKIP=0` off | CPU flash attention skips K blocks that are −inf for every query row; same bytes |
+| Sparse-index FA, few queries | `IK_FA_IDX_SPLIT=0` off | QSA / DSA attention of an MTP check or batched decode split over (query, head) pairs |
+| IQ3_XXS / IQ3_S decode kernels | `IK_IQ3XXS_GATHER=0` / `IK_IQ3S_GATHER=0` off | AVX-512 gather kernels for 1..8 rows; other summation order, so the last bits differ |
+| GLM5NEXT DSA fused | `IK_GLM_DSA_FUSED=0` / `IK_GLM_DSA_FUSED_MTP=0` off | DSA k-pool selection through the fused INDEXER_TOPK op with cached pooled keys, NextN (MTP) layer included |
+| CPU dup I32 → F32 | always | the GLM5NEXT MTP graph casts positions; the CPU backend aborted (upstream issue [#3045](https://github.com/ikawrakow/ik_llama.cpp/issues/3045), fix pending in [#3073](https://github.com/ikawrakow/ik_llama.cpp/pull/3073)) |
+| GLM-5.3-Flash vision | projector type `glm5v` | port of the llama.cpp glm5v projector |
+| MTP prompt logits | `IK_MTP_PROMPT_LOGITS=1` restores | with MTP the prompt tokens no longer ask for logits (lm_head over the batch, ~2 GB copy on long prompts) |
+| Checkpoint buffer pool | `IK_CKPT_POOL=0` off | the server reuses and prefills context-checkpoint buffers instead of a fresh 100+ MiB allocation per turn |
+| `prompt_progress` | request field `"return_progress": true` | streaming chat chunks with prompt progress, in the llama.cpp format |
+| No lm_head for embeddings (branch `emb`) | `IK_EMB_KEEP_LOGITS=1` keeps it | in embeddings mode the output layer is dropped from the graph; same embeddings |
+
+**Upstream did it better or first, dropped from the fork:** GQA split-K flash attention for 2..7 query tokens
+([#3005](https://github.com/ikawrakow/ik_llama.cpp/pull/3005); it beat our own few-row path by 6–19 % in generation with
+MTP), repetition penalties over the window ([#3001](https://github.com/ikawrakow/ik_llama.cpp/pull/3001)), releasing a
+slot cancelled while its prompt is read ([#2970](https://github.com/ikawrakow/ik_llama.cpp/pull/2970)), checkpoints
+restored on a token boundary ([#2827](https://github.com/ikawrakow/ik_llama.cpp/pull/2827)), the in-place VISION rope fix
+([#2814](https://github.com/ikawrakow/ik_llama.cpp/pull/2814)). Upstream [#3071](https://github.com/ikawrakow/ik_llama.cpp/pull/3071)
+(CPU FA without a mask, for vision) is a different case from our AMX FA over an index and is kept as upstream wrote it.
+
+## Measurements: fork vs upstream `main`
+
+Quiet runs (no other load on the host). Xeon Gold 5412U (a VM with 48 vCPUs on its 24 cores, one NUMA node, DDR5),
+24 threads, no GPU. Upstream `main` at `e7742f52` and this fork built the same way (GCC 14.2, Release, `GGML_NATIVE=ON`,
+`GGML_IQK_FA_ALL_QUANTS=ON`); flash attention on, fused MoE on (the default). Original weights only:
+
+- **Qwen3.8-Flash-Next Q8_0** — unsloth GGUF of the original weights (`unsloth/Qwen3.8-Flash-Next-GGUF`, folder `Q8_0`,
+  188 GB): MoE with 512 experts / 10 active, hybrid linear + sparse attention, plus a 51B-parameter n-gram embedding
+  table that is only read by rows.
+- **Gemma 4 26B-A4B-it UD-Q4_K_M** — unsloth GGUF of the original weights (`unsloth/gemma-4-26B-A4B-it-GGUF`).
+- **Qwen3.8-27B Q8_0** — `ggml-org/Qwen3.8-27B-GGUF`, repacked offline to Q8_0_R8 (same weights; `-rtr` is then a no-op).
+
+Every run was checked for page faults: the numbers below have (near) zero major faults, i.e. the weights were in RAM.
+
+**Qwen3.8-Flash-Next Q8_0**, `llama-sweep-bench -c 32768 -ub 4096 -b 4096 -n 128 --defer-ple` (tokens/s for 4096 prompt
+tokens / 128 generated tokens at the given depth; one pass after a warm-up pass). `llama-bench` is not used here: it has no
+`--defer-ple`, so every load pulls the 51 GB n-gram table into the page cache and the 188 GB file no longer stays
+resident in 200 GB of RAM. Both sides are shown with and without `-rtr` (with `--defer-ple`, `-rtr` copies only the
+repacked weights, ~127 GiB, into memory):
+
+| Depth | PP upstream | PP upstream `-rtr` | PP fork | PP fork `-rtr` | TG upstream | TG upstream `-rtr` | TG fork | TG fork `-rtr` |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 214.2 | 213.7 | 358.7 | 370.0 | 18.65 | 19.63 | 18.32 | 20.04 |
+| 4096 | 189.0 | 196.7 | 353.0 | 346.9 | 16.96 | 18.06 | 17.60 | 18.35 |
+| 8192 | 183.6 | 200.5 | 314.4 | 347.4 | 16.53 | 17.60 | 17.89 | 19.19 |
+| 12288 | 186.9 | 195.3 | 334.1 | 339.5 | 16.01 | 17.14 | 16.84 | 19.23 |
+| 16384 | 162.8 | 193.7 | 340.8 | 347.7 | 15.48 | 16.93 | 17.64 | 17.94 |
+| 20480 | 185.1 | 192.7 | 315.2 | 348.7 | 15.38 | 16.24 | 17.36 | 19.17 |
+| 24576 | 175.5 | 192.5 | 310.3 | 340.0 | 14.99 | 16.43 | 16.95 | 18.77 |
+| 28672 | 169.5 | 188.3 | 336.7 | 333.8 | 15.09 | 16.04 | 17.37 | 18.13 |
+
+Best against best (`-rtr` on both): prompt processing ×1.73–1.81 at every depth (214 → 370 at 0, 194 → 348 at 16K,
+188 → 334 at 28K); generation +2 % up to 4K and +6–18 % from 8K (likely the fork's sparse-attention decode changes: parallel top-k
+selection and the (query, head) split).
+
+**Gemma 4 26B-A4B-it UD-Q4_K_M** and **Qwen3.8-27B Q8_0_R8**, `llama-bench -t 24 -fa 1`, median of 5 runs (pp512,
+pp2048, tg128) or 3 runs (pp8192, pp32768). For Gemma, upstream was measured with and without `-rtr` and the better of
+the two is shown per test; the fork runs without `-rtr`.
+
+| Model | ubatch | Test | upstream | fork | fork / upstream |
+|---|---|---|---|---|---|
+| Gemma 4 26B-A4B-it UD-Q4_K_M | 2048 | pp512 | 574.8 (`-rtr`) | 686.4 | ×1.19 |
+| | | pp2048 | 447.1 (`-rtr`) | 808.9 | ×1.81 |
+| | | pp8192 | 351.6 | 744.8 | ×2.12 |
+| | | pp32768 | 224.2 | 620.1 | ×2.77 |
+| | | tg128 | 39.1 | 38.8 | ×0.99 |
+| Qwen3.8-27B Q8_0_R8 (dense, hybrid attention) | 4096 | pp512 | 107.9 | 193.0 | ×1.79 |
+| | | pp2048 | 113.1 | 204.9 | ×1.81 |
+| | | pp8192 | 99.2 | 180.3 | ×1.82 |
+| | | tg128 | 6.55 | 6.67 | ×1.02 |
+
+Prompt processing gains ×1.2–2.8, more with longer prompts (AMX flash attention); generation stays on the iqk kernels and
+is unchanged within noise, except the sparse-attention model above. Two of the five upstream pp512 runs of the 27B were at
+57–58 t/s (the other three 108–114); the medians hide that.
+
+**Quality** (`llama-perplexity`, upstream logits as the base, source code text):
+
+| Model | Text | PPL upstream | PPL fork | mean KLD | same top-1 |
+|---|---|---|---|---|---|
+| Qwen3.8-Flash-Next Q8_0 | 12K tokens, 1 chunk, ubatch 4096 | 1.4585 | 1.4612 | 0.0069 | 98.7 % |
+| Qwen3.8-27B Q8_0_R8 | 4 × 2048 | 2.2090 | 2.2065 | 0.0005 | 99.4 % |
+| Gemma 4 26B-A4B-it UD-Q4_K_M | 8 × 2048 | 29.0 (36.4 with `-rtr`) | 29.8 | see below | |
+
+On this Gemma file and text every CPU path disagrees with every other one by a similar amount: upstream with `-rtr`
+against upstream without it KLD 0.63 (same top-1 83.4 %), the fork against upstream without `-rtr` 0.59 (84.7 %), the
+fork with the AMX flash attention off 0.54 (84.8 %); an F16 reference made from the same weights is further from all of
+them (PPL 40.7). The model is very sensitive to the precision of the activations here, so these KLDs do not rank the
+paths; the fork's perplexity is within the spread of upstream's own two paths.
+
+**Embeddings** (branch `emb`): Qwen3-Embedding-0.6B Q8_0, 12 threads: 1393 → 2804 tokens/s at one sequence when the
+lm_head is dropped (it was 36 % of an embedding batch; measured on the previous upstream base); the embeddings are
+the same bytes.
+
+**Earlier work, and what upstream caught up with.** The first AMX matmul (late October, the 80B-class MoE at 8.7K tokens,
+ubatch 512) took prompt processing from 160 to 216 tokens/s with the same build; AMX flash attention and the indexer
+changes then gave 334 / 309 tokens/s at 8.7K / 63K (ubatch 2048). Our own few-row GQA attention for MTP was replaced by
+upstream [#3005](https://github.com/ikawrakow/ik_llama.cpp/pull/3005), which was 6–19 % faster in generation with MTP in our
+server tests, and several server fixes we carried were done upstream independently (list above). The fork's lead is in
+prompt processing.
+
+## Build and run
+
+Linux, a CPU with AMX (Sapphire Rapids or newer), GCC 13+ or Clang 16+. Build natively on the AMX machine:
+
+```bash
+git clone -b amx https://github.com/amx-community/ik_llama.cpp
+cd ik_llama.cpp
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON
+cmake --build build -j
+./build/bin/llama-server -m model.gguf -t 24 -fa on -ub 2048 -b 2048
+```
+
+Nothing has to be switched on: the AMX paths start when the CPU and kernel allow them (check for
+`AMX` in `lscpu` flags; a container may need the `arch_prctl` syscall allowed). Larger ubatches (`-ub 2048`–`4096`) give
+AMX bigger tiles of work. AMX takes Q8_0 and Q8_0_R8 directly, so Q8_0 models may use `-rtr` (add `--defer-ple` for
+models with large row-lookup tables, or `-rtr` copies those into memory too). Weights that `-rtr` turns into `_R4` types run
+on the upstream kernels, so run Q4_K / Q6_K / IQ models without `-rtr`.
+
+## Known gaps
+
+- AMX paths need Linux and a CPU with AMX-BF16; only one machine (Xeon Gold 5412U) was measured.
+- The GLM5NEXT, vision, MTP-logits and checkpoint-pool patches were not re-run after this rebase (they need models larger
+  than our test VM); they build and their code did not change in the rebase.
+- The AMX dense up/gate path changes the greedy answer of some MoE models slightly without a speed gain on long prompts;
+  we run those with `IK_AMX_DENSE_UG=0`.
+- The AMX MoE up/gate path handles SiLU only, so the expert up/gate of GELU models (Gemma) stays on iqk; Q5_1 experts
+  (used by some dynamic quants) are not converted for AMX either.
+- `IK_AMX_REF=1` (the exact-f32 reference) gave a wrong result on plain Q8_0 weights in our test (PPL 2.00 against 1.46);
+  it was only validated on Q8_0_R8.
+- No GPU code is touched; hybrid CPU+GPU setups were not tested.
+
+---
+
 # ik_llama.cpp: llama.cpp fork with better CPU performance
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
