@@ -64,7 +64,7 @@ void iqk_amx_moe_ref(int type, int n_as, const int64_t * counts, const void * ro
                      float * dst, size_t nb1, size_t nb2, int ith, int nth);
 
 
-// prompt-processing flash attention on AMX (see iqk_amx.cpp). iqk_amx_fa_min_rows: 0 = off (IK_AMX_FA unset or AMX off)
+// prompt-processing flash attention on AMX (see iqk_amx.cpp). iqk_amx_fa_min_rows: 0 = off (IK_AMX_FA=0 or AMX off)
 int iqk_amx_fa_min_rows(void);
 // all threads; returns false when not handled. idx (optional): [idx_ne0 x neq1] cell indices per query, -1 = unused
 bool iqk_amx_flash_attn(bool kv_bf16, int Dk, int Dv, int neq1, int neq2, int nek1, int nek2,
@@ -74,7 +74,7 @@ bool iqk_amx_flash_attn(bool kv_bf16, int Dk, int Dv, int neq1, int neq2, int ne
         float scale, float * qkv, long nb1, int ne1, int ith, int nth);
 
 
-// INDEXER_TOPK block scores on AMX (IK_AMX_TOPK=1): prepare (thread 0) -> barrier -> pack (all) -> barrier -> scores
+// INDEXER_TOPK block scores on AMX (IK_AMX_TOPK=0 disables): prepare (thread 0) -> barrier -> pack (all) -> barrier -> scores
 bool iqk_amx_idx_enabled(void);
 void iqk_amx_idx_prepare(int nb, int D);
 void iqk_amx_idx_pack(const void * k, long k_nb1, int nb, int D, int ith, int nth);
