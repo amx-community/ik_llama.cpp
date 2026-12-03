@@ -12,6 +12,7 @@
 #include "ggml-quants.h"
 #include "ggml.h"
 #include "ggml-moe-prefetch.h"
+#include "ggml-barrier.h"
 #include "iqk/iqk_quantize.h"
 #include "iqk/iqk_cpu_ops.h"
 #if GGML_USE_IQK_MULMAT
@@ -3230,6 +3231,7 @@ struct ggml_compute_state_shared {
     // synchronization primitives
     atomic_int n_barrier;
     atomic_int n_barrier_passed;
+    void * hbt; // hierarchical barrier (IK_HIER_BARRIER=1), NULL when not used
 
     ggml_abort_callback abort_callback; // abort ggml_graph_compute when true
     void * abort_callback_data;
@@ -5149,22 +5151,34 @@ static inline void ggml_barrier_impl(struct ggml_compute_state_shared * shared) 
     }
 }
 
-#ifdef GGML_USE_OPENMP
-static void ggml_barrier(struct ggml_compute_state_shared * shared) {
+// The hierarchical barrier (ggml-barrier.c) is opt-in: IK_HIER_BARRIER=1. Without it the barrier is the existing one:
+// the OpenMP barrier for n_batch <= 32 in OpenMP builds, the atomic spin barrier above otherwise.
+static bool ggml_hier_barrier_enabled(void) {
+    static int v = -1;
+    if (v < 0) { const char * e = getenv("IK_HIER_BARRIER"); v = e && atoi(e) != 0; }
+    return v != 0;
+}
+
+static void ggml_barrier(const struct ggml_compute_params * params) {
+    if (!params || !params->shared) return;
+    struct ggml_compute_state_shared * shared = params->shared;
     if (shared->n_threads == 1) {
         return;
     }
-    if (shared && shared->n_batch > 32) {
+    if (shared->hbt) {
+        ggml_barrier_arrive_and_wait(shared->hbt, params->ith);
+        return;
+    }
+#ifdef GGML_USE_OPENMP
+    if (shared->n_batch > 32) {
         ggml_barrier_impl(shared);
         return;
     }
     #pragma omp barrier
-}
 #else
-static void ggml_barrier(struct ggml_compute_state_shared * shared) {
     ggml_barrier_impl(shared);
-}
 #endif
+}
 
 // TODO: make this somehow automatically executed
 //       some sort of "sentry" mechanism
@@ -15212,7 +15226,7 @@ static void ggml_compute_forward_acc_f32(
                 ((char *) src0->data),
                 ggml_nbytes(dst));
         }
-        ggml_barrier(params->shared);
+        ggml_barrier(params);
     }
 
     const int ith = params->ith;
@@ -19284,9 +19298,9 @@ static int ggml_compute_forward_mul_mat(
                 return node_n;
             }
             if (ith == 0) iqk_amx_prepare(amx_rows, ne00);
-            ggml_barrier(params->shared);
+            ggml_barrier(params);
             iqk_amx_convert(amx_rows, ne00, (const char *) src1->data, nb11, ith, nth);
-            ggml_barrier(params->shared);
+            ggml_barrier(params);
             iqk_amx_mul_mat(amx_type, ne01, amx_rows, ne00, src0->data, nb01, (float *) dst->data, nb1, ith, nth);
             return node_n;
         }
@@ -19349,7 +19363,7 @@ static int ggml_compute_forward_mul_mat(
             }
         }
 
-        ggml_barrier(params->shared);
+        ggml_barrier(params);
 
 #if IK_PRINT_TIMING
         int64_t t2 = ggml_time_us();
@@ -19403,7 +19417,7 @@ static int ggml_compute_forward_mul_mat(
     if (ith == 0) {
         atomic_store(&params->shared->current_chunk, nth);
     }
-    ggml_barrier(params->shared);
+    ggml_barrier(params);
 
     // This is the size of the first dimension of the result, so we can iterate that way. (see the ASSERT above, these are the same numbers)
     const int64_t nr0 = ne0;
@@ -19649,7 +19663,7 @@ static void ggml_compute_forward_mul_mat_id(
         atomic_store(&params->shared->current_chunk, nth);
     }
 
-    ggml_barrier(params->shared);
+    ggml_barrier(params);
 
 #if GGML_USE_IQK_MULMAT
 #if defined GGML_EXPERT_CHUNKING
@@ -19681,9 +19695,9 @@ static void ggml_compute_forward_mul_mat_id(
             }
             if (amx_moe_min_rows > 0 && amx_type && src1->type == GGML_TYPE_F32 && iqk_amx_supports(amx_type, ne01, ne00)) {
                 if (ith == 0) { iqk_amx_moe_set_src(amx_src); iqk_amx_moe_prepare(n_as, matrix_row_counts, amx_moe_min_rows, ne01, ne00, nth); }
-                ggml_barrier(params->shared);
+                ggml_barrier(params);
                 iqk_amx_moe_gather(matrix_row_counts, matrix_rows, ne12, ne11, (const char *) src1->data, nb11, nb12, ne00, ith, nth);
-                ggml_barrier(params->shared);
+                ggml_barrier(params);
                 iqk_amx_moe_mul_mat(amx_type, matrix_row_counts, matrix_rows, ne12, ne01, ne00, (const char *) src0->data,
                                     nb02, nb01, (float *) dst->data, nb1, nb2, ith, nth);
                 amx_min = amx_moe_min_rows;
@@ -19727,7 +19741,7 @@ IQK_MulMat_Not_Available0:;
     if (ith == 0) {
         atomic_store(&params->shared->current_chunk, 0);
     }
-    ggml_barrier(params->shared);
+    ggml_barrier(params);
 #endif
 #endif
 
@@ -20020,7 +20034,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
         atomic_store(&params->shared->current_chunk, nth);
     }
 
-    ggml_barrier(params->shared);
+    ggml_barrier(params);
 
     const float limit = *(const float *)(dst->op_params + 1);
     const float situ_beta = *(const float *)(dst->op_params + 2);
@@ -20058,9 +20072,9 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
         if (amx_moe_min_rows > 0 && amx_type && src1->type == GGML_TYPE_F32 && dst->op_params[0] == GGML_UNARY_OP_SILU &&
             !up_b && !gate_b && iqk_amx_supports(amx_type, nr0_base, ne00)) {
             if (ith == 0) { iqk_amx_moe_set_src(amx_src); iqk_amx_moe_set_limit(limit); iqk_amx_moe_prepare(n_as, matrix_row_counts, amx_moe_min_rows, nr0_base, ne00, nth); }
-            ggml_barrier(params->shared);
+            ggml_barrier(params);
             iqk_amx_moe_gather(matrix_row_counts, matrix_rows, ne12, ne11, (const char *) src1->data, nb11, nb12, ne00, ith, nth);
-            ggml_barrier(params->shared);
+            ggml_barrier(params);
             const char * w_gate = src0_2 ? (const char *) src0_2->data : (const char *) src0_1->data;
             const char * w_up   = src0_2 ? (const char *) src0_1->data : (const char *) src0_1->data + nb02/2;
             iqk_amx_moe_up_gate(amx_type, matrix_row_counts, matrix_rows, ne12, nr0_base, ne00, w_gate, w_up, nb02, nb01,
@@ -20122,7 +20136,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
 
 #else
 
-    ggml_barrier(params->shared);
+    ggml_barrier(params);
 
     const float limit = *(const float *)(dst->op_params + 1);
     const float situ_beta = *(const float *)(dst->op_params + 2);
@@ -20233,9 +20247,9 @@ static void ggml_compute_forward_mul_mat_up_gate(
                 iqk_amx_moe_set_src(amx_src); iqk_amx_moe_set_limit(amx_limit);
                 iqk_amx_moe_prepare(1, counts, 1, ne01, ne00, nth);
             }
-            ggml_barrier(params->shared);
+            ggml_barrier(params);
             iqk_amx_moe_gather(counts, rows, ne11, ne11, (const char *) src1->data, nb11, nb12, ne00, ith, nth);
-            ggml_barrier(params->shared);
+            ggml_barrier(params);
             iqk_amx_moe_up_gate(amx_type, counts, rows, ne11, ne01, ne00, (const char *) dst->src[1]->data,
                                 (const char *) dst->src[0]->data, 0, nb01, (float *) dst->data, nb1, nb2, ith, nth);
             return;
@@ -20263,7 +20277,7 @@ static void ggml_compute_forward_mul_mat_up_gate(
                    ne10);
     }
 
-    ggml_barrier(params->shared);
+    ggml_barrier(params);
 
     float limit = *(const float *)(dst->op_params + 1);
     const float situ_beta = *(const float *)(dst->op_params + 2);
@@ -20377,7 +20391,7 @@ static void ggml_compute_forward_out_prod_f32(
     if (ith == 0) {
         ggml_vec_set_f32(ne0*ne1*ne2*ne3, dst->data, 0);
     }
-    ggml_barrier(params->shared);
+    ggml_barrier(params);
 
     // dst[:,:,:,:] = 0
     // for i2,i3:
@@ -20495,7 +20509,7 @@ static void ggml_compute_forward_out_prod_q_f32(
     if (ith == 0) {
         ggml_vec_set_f32(ne0*ne1*ne2*ne3, dst->data, 0);
     }
-    ggml_barrier(params->shared);
+    ggml_barrier(params);
 
     // parallelize by last three dimensions
 
@@ -20920,7 +20934,7 @@ static void ggml_compute_forward_set_f32(
                 ((char *) src0->data),
                 ggml_nbytes(dst));
         }
-        ggml_barrier(params->shared);
+        ggml_barrier(params);
     }
 
     const int ith = params->ith;
@@ -21816,7 +21830,7 @@ static void ggml_compute_forward_diag_mask_f32(
                 ((char *) src0->data),
                 ggml_nbytes(dst));
         }
-        ggml_barrier(params->shared);
+        ggml_barrier(params);
     }
 
     // TODO: handle transposed/permuted matrices
@@ -23228,7 +23242,7 @@ static void ggml_compute_forward_conv_transpose_1d_f16_f32(
         // need to zero dst since we are accumulating into it
         memset(dst->data, 0, ggml_nbytes(dst));
     }
-    ggml_barrier(params->shared);
+    ggml_barrier(params);
 
     const int32_t s0 = ((const int32_t*)(dst->op_params))[0];
 
@@ -23316,7 +23330,7 @@ static void ggml_compute_forward_conv_transpose_1d_f32(
         // need to zero dst since we are accumulating into it
         memset(dst->data, 0, ggml_nbytes(dst));
     }
-    ggml_barrier(params->shared);
+    ggml_barrier(params);
 
     const int32_t s0 = ((const int32_t*)(dst->op_params))[0];
 
@@ -23678,7 +23692,7 @@ static void ggml_compute_forward_conv_2d_impl(const struct ggml_compute_params *
             }
         }   // patches handled by this thread
 
-        ggml_barrier(params->shared);
+        ggml_barrier(params);
 
         float * gemm_output = (float *) ((char *) tmp + patches_per_batch * knl_n * traits->type_size);
 
@@ -23687,7 +23701,7 @@ static void ggml_compute_forward_conv_2d_impl(const struct ggml_compute_params *
         // GEMM: patches[patch_n, knl_n] × kernel[knl_n, c_out] = output[patch_n, c_out]
         ggml_call_mul_mat(kernel_type, params, patch_n, c_out, knl_n, tmp, knl_data, gemm_output);
 
-        ggml_barrier(params->shared);
+        ggml_barrier(params);
 
         //permute back [OC, N, OH, OW] to [N, OC, OH, OW]
         const int64_t permute_per_thread = (patch_n + params->nth - 1) / params->nth;
@@ -23951,7 +23965,7 @@ static void ggml_compute_forward_conv_transpose_2d(
 
         memset(dst->data, 0, ggml_nbytes(dst));
     }
-    ggml_barrier(params->shared);
+    ggml_barrier(params);
 
     const int32_t stride = ggml_get_op_params_i32(dst, 0);
 
@@ -24833,7 +24847,7 @@ void ggml_compute_forward_flash_attn_ext_f16(
                 Dk, Dv, neq1, nek1, q->nb[1], k->nb[1], v->nb[1], mask ? mask->nb[1] : 0,
                 q->data, k->data, v->data, mask ? mask->data : NULL, sinks ? sinks->data : NULL,
                 scale, softcap, (float *)dst->data,
-                params->wdata, (barrier_t)ggml_barrier, (void *)params->shared, ith, nth, dst->op_params[4],
+                params->wdata, (barrier_t)ggml_barrier, (void *)(uintptr_t)params, ith, nth, dst->op_params[4],
                 dst)) return;
 
 //    if (max_bias <= 0.0f && q->type == GGML_TYPE_F32 && mask && mask->type == GGML_TYPE_F16) {
@@ -25150,7 +25164,7 @@ static void ggml_compute_forward_flash_attn_back_f32(
     if (ith == 0) {
         memset(dst->data, 0, nb0*ne0*ne1*ne2*ne3);
     }
-    ggml_barrier(params->shared);
+    ggml_barrier(params);
 
     const int64_t elem_q = ggml_nelements(q);
     const int64_t elem_k = ggml_nelements(k);
@@ -28351,7 +28365,7 @@ static void ggml_compute_forward_add_rel_pos_f32(
         if (params->ith == 0) {
             memcpy((char *) dst->data, (char *) src0->data, ggml_nbytes(dst));
         }
-        ggml_barrier(params->shared);
+        ggml_barrier(params);
     }
     // ref: https://github.com/facebookresearch/segment-anything/blob/main/segment_anything/modeling/image_encoder.py#L357-L359
 
@@ -28636,7 +28650,7 @@ static void ggml_compute_forward_cross_entropy_loss_f32(
     if (ith == 0) {
         memset(sums, 0, sizeof(float) * (nth + nth * nc));
     }
-    ggml_barrier(params->shared);
+    ggml_barrier(params);
 
     const double eps = 1e-9;
 
@@ -28684,7 +28698,7 @@ static void ggml_compute_forward_cross_entropy_loss_f32(
         }
 #endif
     }
-    ggml_barrier(params->shared);
+    ggml_barrier(params);
 
     if (ith == 0) {
         float * dp = (float *) dst->data;
@@ -29304,7 +29318,7 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_INDEXER_TOPK:
             {
-                if (!iqk_indexer_topk(tensor, params->wdata, (barrier_t)ggml_barrier, (void *)params->shared, params->ith, params->nth)) {
+                if (!iqk_indexer_topk(tensor, params->wdata, (barrier_t)ggml_barrier, (void *)params, params->ith, params->nth)) {
                     GGML_ABORT("Fatal error");
                 }
             } break;
@@ -31682,7 +31696,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                     // an op may fuse past the run; whatever it consumed is done and the team skips it
                     state->shared->tiny_run_end[tiny_k & 1] = j - 1;
                 }
-                ggml_barrier(state->shared);
+                ggml_barrier(&params);
                 // two slots: thread 0 cannot reach the run after next before every thread has read this one
                 node_n = state->shared->tiny_run_end[tiny_k & 1];
                 ++tiny_k;
@@ -31704,7 +31718,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             state->shared->ec = GGML_STATUS_ABORTED;
         }
 
-        ggml_barrier(state->shared);
+        ggml_barrier(&params);
 
         if (state->shared->ec != GGML_STATUS_SUCCESS) {
             break;
@@ -31739,6 +31753,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         pthread_getaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity) == 0;
 #endif
 
+    char barrier_data[GGML_BARRIER_SIZE];
+    const bool use_hier_barrier = n_threads > 1 && ggml_hier_barrier_enabled();
+
     struct ggml_compute_state_shared state_shared = {
         /*.cgraph                  =*/ cgraph,
         /*.cgraph_plan             =*/ cplan,
@@ -31746,6 +31763,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.n_batch                 =*/ cgraph->n_batch,
         /*.n_barrier               =*/ 0,
         /*.n_barrier_passed        =*/ 0,
+        /*.hbt                     =*/ NULL,
         /*.abort_callback          =*/ NULL,
         /*.abort_callback_data     =*/ NULL,
         /*.current_chunk           =*/ 0,
@@ -31769,6 +31787,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             {
                 // update the number of threads from the actual number of threads that we got from OpenMP
                 n_threads = omp_get_num_threads();
+                if (use_hier_barrier && n_threads > 1) {
+                    ggml_barrier_init(barrier_data, n_threads, cgraph->n_batch);
+                    state_shared.hbt = barrier_data;
+                }
                 state_shared.n_threads = n_threads;
             }
 
@@ -31802,6 +31824,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             .shared = &state_shared,
         };
     }
+    if (use_hier_barrier) {
+        ggml_barrier_init(barrier_data, n_threads, cgraph->n_batch);
+        state_shared.hbt = barrier_data;
+    }
 
     // create thread pool
     for (int j = 1; j < n_threads; ++j) {
@@ -31822,6 +31848,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         }
     }
 #endif
+
+    if (state_shared.hbt) {
+        ggml_barrier_destroy(state_shared.hbt);
+    }
 
     // don't leave affinity set on the main thread
     clear_numa_thread_affinity();
