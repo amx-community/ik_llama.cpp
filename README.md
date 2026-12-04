@@ -24,7 +24,7 @@ models with MTP, a vision model and an embedding model, 24 threads.
 | Change | Switch | What it does |
 |---|---|---|
 | AMX-BF16 matrix multiplication | on with AMX; `IK_AMX=0` off; `IK_AMX_MIN_ROWS` (64) | prompt-sized MUL_MAT on AMX tiles: Q8_0 / Q8_0_R8 natively, other types through dequantized rows (`IK_AMX_DEQ=0` off); bf16 activations, fp32 accumulation over the whole K |
-| AMX-BF16 MoE | `IK_AMX_MOE_MIN` (32 rows per expert, 0 off) | MOE_FUSED_UP_GATE and MUL_MAT_ID (down) for experts with many rows in the ubatch; IQ3_S, IQ4_XS, Q6_K, Q4_0, Q5_0, IQ4_NL, Q4_K, Q5_K experts converted per work item (`IK_AMX_MOE_CONV=0` off) |
+| AMX-BF16 MoE | `IK_AMX_MOE_MIN` (32 rows per expert, 0 off) | MOE_FUSED_UP_GATE and MUL_MAT_ID (down) for experts with many rows in the ubatch; IQ3_S, IQ4_XS, Q6_K, Q4_0, Q5_0, IQ4_NL, Q4_K, Q5_K experts converted per work item (`IK_AMX_MOE_CONV=0` off); BF16 experts packed into the tiles as they are, no rounding (`IK_AMX_BF16=0` off: BF16 experts back on iqk, dense BF16 through the dequantizing packer) |
 | AMX dense up/gate | `IK_AMX_DENSE_UG=0` off | dense FUSED_UP_GATE through the MoE kernel as one expert |
 | AMX flash attention | on with AMX; `IK_AMX_FA=0` off (`=N`: at least N queries, default 32) | prompt-processing FLASH_ATTN_EXT with f16 / bf16 K/V on AMX tiles, also sparse QSA / DSA layers that pass an index of visible cells instead of a mask |
 | AMX indexer scores | on with AMX; `IK_AMX_TOPK=0` off | INDEXER_TOPK block scores of sparse-attention models on AMX tiles |
