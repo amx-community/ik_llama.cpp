@@ -306,8 +306,27 @@ void pack_block_deq(int gtype, const char * W, size_t row_size, int n0, int ib, 
         _mm512_store_si512((__m512i *) (tile + 32 * kk), _mm512_i32gather_epi32(_mm512_add_epi32(col, _mm512_set1_epi32(kk)), (const void *) tmp, 4));
     }
 }
+// BF16 weights go into the tiles as they are: the 32 k of a row in a k block are 64 bytes = 16 k pairs, so 16 rows
+// transposed as dwords are the B tile (tile row kk, lane n = k pair kk of row n). No rounding: the same tile bits as the
+// dequantizing path (bf16 -> f32 -> bf16 is exact).
+void pack_block_bf16(const char * W, size_t row_size, int n0, int ib, uint16_t * tile) {
+    const char * base = W + (size_t) n0 * row_size + (size_t) ib * 64;
+    __m512i r[16];
+    for (int n = 0; n < 16; ++n) r[n] = _mm512_loadu_si512((const void *) (base + n * row_size));
+    transpose16(r);                            // r[kk] lane n: dword kk of row n
+    for (int kk = 0; kk < 16; ++kk) _mm512_store_si512((__m512i *) (tile + 32 * kk), r[kk]);
+}
+
+// IK_AMX_BF16=0: BF16 experts stay on iqk and dense BF16 weights go through the dequantizing packer
+static bool bf16_on() {
+    static int on = -1;
+    if (on < 0) { const char * e = getenv("IK_AMX_BF16"); on = !e || atoi(e) != 0; }
+    return on;
+}
+
 inline void pack_any(int type, const char * W, size_t row_size, int n0, int ib, long K, uint16_t * tile, __m512i perm) {
-    if (type >= IQK_AMX_DEQ_BASE) pack_block_deq(type - IQK_AMX_DEQ_BASE, W, row_size, n0, ib, K, tile);
+    if (type == IQK_AMX_BF16 || (type == IQK_AMX_DEQ_BASE + GGML_TYPE_BF16 && bf16_on())) pack_block_bf16(W, row_size, n0, ib, tile);
+    else if (type >= IQK_AMX_DEQ_BASE) pack_block_deq(type - IQK_AMX_DEQ_BASE, W, row_size, n0, ib, K, tile);
     else if (type == IQK_AMX_Q8_0_R8) pack_block_r8(W, row_size, n0, ib, tile, perm);
     else pack_block_q8(W, row_size, n0, ib, tile, perm);
 }
@@ -369,6 +388,7 @@ inline bool moe_direct(int src_type) { return src_type == GGML_TYPE_Q4_K && q4k_
 inline void pack_moe(int type, int src_type, const char * W, size_t row_size, int n0, int ib, uint16_t * tile, __m512i perm) {
     if (moe_direct(src_type)) pack_block_q4k(W, row_size, n0, ib, tile, perm);
     else if (conv_to_q81(src_type)) pack_block_r81(W, row_size, n0, ib, tile, perm);
+    else if (type == IQK_AMX_BF16) pack_block_bf16(W, row_size, n0, ib, tile);
     else if (type == IQK_AMX_Q8_0_R8) pack_block_r8(W, row_size, n0, ib, tile, perm);
     else pack_block_q8(W, row_size, n0, ib, tile, perm);
 }
@@ -412,6 +432,10 @@ extern "C" bool iqk_amx_enabled(void) {
     return g_amx_state == 1;
 }
 
+extern "C" bool iqk_amx_bf16_enabled(void) {
+    return iqk_amx_enabled() && bf16_on();
+}
+
 extern "C" bool iqk_amx_deq_supported(int t) {
     static int on = -1;
     if (on < 0) { const char * e = getenv("IK_AMX_DEQ"); on = !e || atoi(e) != 0; }
@@ -435,7 +459,8 @@ extern "C" bool iqk_amx_supports(int type, long N, long K) {
         const long kq = amx_ext_on() ? std::max<long>(32, ggml_blck_size((enum ggml_type) t)) : 256;
         return iqk_amx_deq_supported(t) && N % 32 == 0 && K % kq == 0;
     }
-    if (type != IQK_AMX_Q8_0 && type != IQK_AMX_Q8_0_R8) return false;
+    if (type == IQK_AMX_BF16 && !bf16_on()) return false;
+    if (type != IQK_AMX_Q8_0 && type != IQK_AMX_Q8_0_R8 && type != IQK_AMX_BF16) return false;
     return N % 32 == 0 && K % 32 == 0;
 }
 
@@ -605,6 +630,11 @@ extern "C" void iqk_amx_mul_mat(int type, long N, long M, long K, const void * W
 namespace {
 // exact f32 row n of a Q8_0 / Q8_0_R8 matrix
 void ref_dequant_row(int type, const void * W, size_t w_row_bytes, long n, long K, float * w) {
+    if (type == IQK_AMX_BF16) {
+        const uint16_t * p = (const uint16_t *) ((const char *) W + (size_t) n * w_row_bytes);
+        for (long k = 0; k < K; ++k) { uint32_t u = (uint32_t) p[k] << 16; memcpy(w + k, &u, 4); }
+        return;
+    }
     for (long ib = 0; ib < K / kQK; ++ib) {
         float d;
         int8_t tmp[kQK];
@@ -1412,6 +1442,7 @@ extern "C" void iqk_amx_idx_scores(const void * q, long q_nb1, long q_nb2, int n
 #else  // no AMX at compile time
 
 extern "C" bool iqk_amx_enabled(void) { return false; }
+extern "C" bool iqk_amx_bf16_enabled(void) { return false; }
 extern "C" bool iqk_amx_supports(int, long, long) { return false; }
 extern "C" bool iqk_amx_deq_supported(int) { return false; }
 extern "C" void iqk_amx_prepare(long, long) {}

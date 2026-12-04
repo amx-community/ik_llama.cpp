@@ -19658,7 +19658,8 @@ static void ggml_compute_forward_mul_mat_id(
                 const char * e = getenv("IK_AMX_MOE_MIN");
                 amx_moe_min_rows = e ? atoi(e) : 32;
             }
-            int amx_type = type == GGML_TYPE_Q8_0_R8 ? IQK_AMX_Q8_0_R8 : type == GGML_TYPE_Q8_0 ? IQK_AMX_Q8_0 : 0;
+            int amx_type = type == GGML_TYPE_Q8_0_R8 ? IQK_AMX_Q8_0_R8 : type == GGML_TYPE_Q8_0 ? IQK_AMX_Q8_0 :
+                           type == GGML_TYPE_BF16 && iqk_amx_bf16_enabled() ? IQK_AMX_BF16 : 0;
             // experts of other types (IQ3_S, IQ4_XS, K-quants, ...) are converted per work item, see iqk_amx_moe_conv_supported
             const int amx_src = !amx_type && iqk_amx_moe_conv_supported(type, ne01, ne00) ? (int) type : 0;
             if (amx_src) amx_type = IQK_AMX_Q8_0_R8;
@@ -20030,7 +20031,8 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
             const char * e = getenv("IK_AMX_MOE_MIN");
             amx_moe_min_rows = e ? atoi(e) : 32;
         }
-        int amx_type = type == GGML_TYPE_Q8_0_R8 ? IQK_AMX_Q8_0_R8 : type == GGML_TYPE_Q8_0 ? IQK_AMX_Q8_0 : 0;
+        int amx_type = type == GGML_TYPE_Q8_0_R8 ? IQK_AMX_Q8_0_R8 : type == GGML_TYPE_Q8_0 ? IQK_AMX_Q8_0 :
+                       type == GGML_TYPE_BF16 && iqk_amx_bf16_enabled() ? IQK_AMX_BF16 : 0;
         // experts of other types (IQ3_S, IQ4_XS, K-quants, ...) are converted per work item, see iqk_amx_moe_conv_supported
         const int amx_src = !amx_type && iqk_amx_moe_conv_supported(type, nr0_base, ne00) ? (int) type : 0;
         if (amx_src) amx_type = IQK_AMX_Q8_0_R8;
@@ -20207,7 +20209,8 @@ static void ggml_compute_forward_mul_mat_up_gate(
         if (amx_dense_ug < 0) { const char * e = getenv("IK_AMX_DENSE_UG"); amx_dense_ug = !e || atoi(e) != 0; }
         if (amx_min_rows < 0) { const char * e = getenv("IK_AMX_MIN_ROWS"); amx_min_rows = e ? atoi(e) : 64; }
         const float amx_limit = *(const float *)(dst->op_params + 1);
-        int amx_type = type == GGML_TYPE_Q8_0_R8 ? IQK_AMX_Q8_0_R8 : type == GGML_TYPE_Q8_0 ? IQK_AMX_Q8_0 : 0;
+        int amx_type = type == GGML_TYPE_Q8_0_R8 ? IQK_AMX_Q8_0_R8 : type == GGML_TYPE_Q8_0 ? IQK_AMX_Q8_0 :
+                       type == GGML_TYPE_BF16 && iqk_amx_bf16_enabled() ? IQK_AMX_BF16 : 0;
         const int amx_src = !amx_type && iqk_amx_moe_conv_supported(type, ne01, ne00) ? (int) type : 0;
         if (amx_src) amx_type = IQK_AMX_Q8_0_R8;
         if (amx_dense_ug && amx_type && src1->type == GGML_TYPE_F32 && dst->op_params[0] == GGML_UNARY_OP_SILU &&
