@@ -12,12 +12,16 @@ extern "C" {
 // weight types understood by iqk_amx_mul_mat (the caller maps ggml types to these)
 #define IQK_AMX_Q8_0    1
 #define IQK_AMX_Q8_0_R8 2
+// BF16 rows packed into the tiles without rounding (MoE experts; dense BF16 uses the same packer via IQK_AMX_DEQ_BASE)
+#define IQK_AMX_BF16    3
 // any ggml type with to_float, dequantized to bf16 while packing: IQK_AMX_DEQ_BASE + ggml type
 #define IQK_AMX_DEQ_BASE 1000
 bool iqk_amx_deq_supported(int ggml_type);
 
 // AMX usable in this process (compiled in, CPU + kernel permission granted, IK_AMX not "0")
 bool iqk_amx_enabled(void);
+// BF16 expert path usable (AMX enabled and IK_AMX_BF16 not "0")
+bool iqk_amx_bf16_enabled(void);
 // shape/type check for one matrix: N weight rows, K row length
 bool iqk_amx_supports(int type, long N, long K);
 // thread 0, before the barrier: make room for M x K bf16 activations
