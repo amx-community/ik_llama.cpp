@@ -749,7 +749,13 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
             return false;
         }
         const bool is_float = !mm.func16 && (typeA == GGML_TYPE_F32 || typeA == GGML_TYPE_F16 || typeA == GGML_TYPE_BF16);
-        if (int num_rows = is_float ? 1 : MulMat::num_rows(ggml_type(typeA)); Ny <= 16 && (is_float || (num_rows >= 4 && Nx%num_rows == 0))) {
+        // Token generation (Ny <= 4) with types that process fewer than 4 rows at a time: the 16-row tiles below can leave
+        // threads idle (256 rows on 24 threads -> 16 busy, 4 rows -> 1 busy). IK_MV_SPLIT=1 splits whole rows evenly over
+        // all threads instead; every row is still one dot product computed the same way, so results do not change.
+        static int mv_split = -1;
+        if (mv_split < 0) { const char * e = getenv("IK_MV_SPLIT"); mv_split = e && atoi(e) != 0; }
+        if (int num_rows = is_float ? 1 : MulMat::num_rows(ggml_type(typeA)); Ny <= 16 && (is_float ||
+                (Nx%num_rows == 0 && (num_rows >= 4 || (mv_split && Ny <= 4))))) {
             int nunit = Nx/num_rows;
             int nper  = (nunit + nth - 1)/nth;
             int first = ith*nper;
