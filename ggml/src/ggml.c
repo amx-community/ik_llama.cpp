@@ -19368,12 +19368,19 @@ static int ggml_compute_forward_mul_mat(
                     vec_dot_type, wdata, row_size,
                     (float *)dst->data, nb1/sizeof(float), ith, nth)) {
             if (!cgraph || type == GGML_TYPE_F8_E4M3_KS) return node_n;
-            while (node_n < cgraph->n_nodes - 1 &&
-                   cgraph->nodes[node_n+1]->op == GGML_OP_MUL_MAT &&
-                   cgraph->nodes[node_n+1]->src[1] == src1 &&
-                   cgraph->nodes[node_n+1]->src[0]->type != GGML_TYPE_F8_E4M3_KS &&
-                   type_traits[cgraph->nodes[node_n+1]->src[0]->type].vec_dot_type == vec_dot_type) {
-                struct ggml_tensor * dst_next  = cgraph->nodes[node_n+1];
+            // Matmuls that share src1 reuse its quantized copy. By default only the adjacent node is checked. Views/reshapes of
+            // the previous result often sit between such matmuls (DeltaNet qkv_mixed / z / beta / alpha, qwen4exp
+            // mix_down / hc_inject); IK_MM_FUSE_NOOP=1 looks past these no-op nodes as well.
+            static int fuse_noop = -1;
+            if (fuse_noop < 0) { const char * e = getenv("IK_MM_FUSE_NOOP"); fuse_noop = e && atoi(e) != 0; }
+            int node_next = node_n + 1;
+            if (fuse_noop) while (node_next < cgraph->n_nodes && ggml_is_noop(cgraph->nodes[node_next])) ++node_next;
+            while (node_next < cgraph->n_nodes &&
+                   cgraph->nodes[node_next]->op == GGML_OP_MUL_MAT &&
+                   cgraph->nodes[node_next]->src[1] == src1 &&
+                   cgraph->nodes[node_next]->src[0]->type != GGML_TYPE_F8_E4M3_KS &&
+                   type_traits[cgraph->nodes[node_next]->src[0]->type].vec_dot_type == vec_dot_type) {
+                struct ggml_tensor * dst_next  = cgraph->nodes[node_next];
                 struct ggml_tensor * src0_next = dst_next->src[0];
                 GGML_ASSERT(dst_next->type == GGML_TYPE_F32);
                 GGML_ASSERT(src0_next->ne[0] == ne00);
@@ -19384,7 +19391,8 @@ static int ggml_compute_forward_mul_mat(
                     src0_next->type, src0_next->data, src0_next->nb[1],
                     vec_dot_type, wdata, row_size,
                     (float *)dst_next->data, dst_next->nb[1]/sizeof(float), ith, nth)) break;
-                ++node_n;
+                node_n = node_next++;
+                if (fuse_noop) while (node_next < cgraph->n_nodes && ggml_is_noop(cgraph->nodes[node_next])) ++node_next;
             }
             return node_n;
         }
