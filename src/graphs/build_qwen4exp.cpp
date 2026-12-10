@@ -5,6 +5,15 @@
 #include "../llama-spec-features-dflash.h"
 
 #include <optional>
+#include <cstdlib>
+#include <cstring>
+#include <strings.h>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <vector>
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
 
 static ggml_tensor * qwen4exp_grouped_rms(
         ggml_context        * ctx0,
@@ -518,6 +527,62 @@ static bool qwen4exp_qsa_gather(
     return true;
 }
 
+
+// The MTP draft only needs the top token of its logits and the target model checks every draft, so its lm_head
+// (248320 x 2048, the largest single matvec of a draft step) can run on a lower-bit copy of the output weight:
+// IK_MTP_OUTPUT_TYPE=q4_0 (or any quantized ggml type name). Off by default. Output text does not change; only draft
+// acceptance may. The copy is made once, at the first MTP graph, from the dequantized rows. Main-model logits keep the
+// original weight.
+static ggml_tensor * qwen4exp_mtp_output_weight(ggml_tensor * output) {
+    static int want = -2;
+    static ggml_type type = GGML_TYPE_COUNT;
+    if (want == -2) {
+        want = 0;
+        if (const char * e = getenv("IK_MTP_OUTPUT_TYPE")) {
+            for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+                const char * n = ggml_type_name((ggml_type) t);
+                if (n && strcasecmp(n, e) == 0) { type = (ggml_type) t; want = 1; break; }
+            }
+            if (!want) LLAMA_LOG_WARN("%s: unknown IK_MTP_OUTPUT_TYPE=%s, keeping the output weight\n", __func__, e);
+        }
+    }
+    if (!want || !output || output->type == type || !ggml_backend_buffer_is_host(output->buffer) ||
+        output->ne[0] % ggml_blck_size(type) != 0) return output;
+    static std::mutex mtx;
+    static std::map<const ggml_tensor *, ggml_tensor *> copies;
+    std::lock_guard<std::mutex> lock(mtx);
+    if (auto it = copies.find(output); it != copies.end()) return it->second;
+    const auto tt = ggml_internal_get_type_traits(output->type);
+    if (!tt.to_float && output->type != GGML_TYPE_F32) return output;
+    ggml_init_params ip = { ggml_tensor_overhead()*2, nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * t = ggml_new_tensor_2d(ctx, type, output->ne[0], output->ne[1]);
+    ggml_set_name(t, "mtp_output_lowbit");
+    if (!ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type())) { ggml_free(ctx); return output; }
+    const int64_t n_per_row = output->ne[0], nrows = output->ne[1];
+    const int nth = std::max(1u, std::min(24u, std::thread::hardware_concurrency()));
+    const int64_t t0 = ggml_time_us();
+    std::vector<std::thread> th;
+    for (int it = 0; it < nth; ++it) th.emplace_back([&, it]() {
+        std::vector<float> row(n_per_row * 64);
+        for (int64_t r0 = it*64; r0 < nrows; r0 += (int64_t) nth*64) {
+            const int64_t nr = std::min<int64_t>(64, nrows - r0);
+            for (int64_t r = 0; r < nr; ++r) {
+                const char * src = (const char *) output->data + (r0 + r)*output->nb[1];
+                if (output->type == GGML_TYPE_F32) memcpy(row.data() + r*n_per_row, src, n_per_row*sizeof(float));
+                else tt.to_float(src, row.data() + r*n_per_row, n_per_row);
+            }
+            // ggml_quantize_chunk reads src + start: hand it this chunk with start 0 and the destination rows directly
+            ggml_quantize_chunk(type, row.data(), (char *) t->data + r0*t->nb[1], 0, nr, n_per_row, nullptr, nullptr);
+        }
+    });
+    for (auto & x : th) x.join();
+    LLAMA_LOG_INFO("%s: MTP draft lm_head %s -> %s (%.1f -> %.1f MiB) in %.2f s\n", __func__, ggml_type_name(output->type),
+            ggml_type_name(type), ggml_nbytes(output)/1048576.0, ggml_nbytes(t)/1048576.0, (ggml_time_us() - t0)*1e-6);
+    copies[output] = t;
+    return t;
+}
+
 ggml_cgraph * llm_build_context::build_qwen4exp() {
 
     ggml_cgraph * gf = new_graph_custom();
@@ -734,7 +799,7 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 nextn.hc_head_norm, nextn.hc_head_down, nextn.hc_head_up,
                 nullptr, nullptr, n_embd, -1, cb);
 
-        cur = llm_build_lora_mm(lctx, ctx0, model.output, cur);
+        cur = llm_build_lora_mm(lctx, ctx0, qwen4exp_mtp_output_weight(model.output), cur);
         cb(cur, "result_output", -1);
         ggml_build_forward_expand(gf, cur);
         return gf;
