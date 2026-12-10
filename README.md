@@ -9,14 +9,18 @@ models with MTP, a vision model and an embedding model, 24 threads.
   it and tested every patch. We trust measurements more than a line-by-line review: each patch was checked by comparing
   output bytes with the previous build and with upstream, by perplexity / KLD, and by speed on the machine above.
 - **Default branch `amx`** = upstream `main` + a short linear series of patches; `main` mirrors upstream. Each rebase onto
-  a newer upstream is tagged `amx-<date>-<upstream sha>`; the current base is upstream `241f7499`
-  (tag `amx-2026-12-04-241f749`). Branch `emb` points at the same commit as `amx` (the embeddings patch is part of the
+  a newer upstream is tagged `amx-<date>-<upstream sha>`; the current base is upstream `d4d74c52`
+  (tag `amx-2026-12-10-d4d74c5`). Branch `emb` points at the same commit as `amx` (the embeddings patch is part of the
   series now).
 - **AMX switches on by itself** when the CPU has it and the Linux kernel grants the AMX tile state (`arch_prctl`);
   otherwise the upstream kernels run. `IK_AMX=0` turns every AMX path off. AMX works in bf16 (activations and weights
   rounded to bf16, fp32 accumulation), so the numbers are not upstream's bit for bit; the quality cost is measured below.
 - The other CPU changes either keep upstream's numbers bit for bit or are marked in the table, and each has a switch
   back to the upstream code. On an AVX2 machine the fork computes the same bytes as upstream (checked on a Zen 3).
+- **The token-generation (decode) switches are opt-in**: `IK_MM_FUSE_NOOP`, `IK_MV_SPLIT`, `IK_TINY_RUN`,
+  `IK_HIER_BARRIER` and `IK_MTP_OUTPUT_TYPE` are off unless set, so without them the binary runs the same code as
+  upstream plus the patches above. On every rebase one build can then compare them on and off, and a switch is dropped
+  once upstream is as fast without it.
 - The upstream README follows below unchanged.
 
 ## What the fork adds
@@ -39,6 +43,11 @@ models with MTP, a vision model and an embedding model, 24 threads.
 | Checkpoint buffer pool | `IK_CKPT_POOL=0` off | the server reuses and prefills context-checkpoint buffers instead of a fresh 100+ MiB allocation per turn |
 | `prompt_progress` | request field `"return_progress": true` | streaming chat chunks with prompt progress, in the llama.cpp format |
 | No lm_head for embeddings | `IK_EMB_KEEP_LOGITS=1` keeps it | in embeddings mode the output layer is dropped from the graph; same embeddings |
+| Matmul fusion across no-op nodes | `IK_MM_FUSE_NOOP=1` (off by default) | MUL_MATs that share src1 reuse its quantized copy also when views / reshapes sit between them (DeltaNet and hyper-connection projections); same bytes |
+| Row split of small matvecs | `IK_MV_SPLIT=1` (off by default) | token generation with non-interleaved types (Q8_0, K-quants): whole rows split evenly over all threads instead of 16-row tiles; same bytes |
+| Tiny-node runs | `IK_TINY_RUN=1` (off by default), `IK_TINY_MAX` (1024 elements) | runs of small elementwise nodes in token generation are computed by one thread, with one barrier per run instead of per node; same bytes |
+| Hierarchical barrier | `IK_HIER_BARRIER=1` (off by default) | cherry-pick of the **still open** upstream PR [#2988](https://github.com/ikawrakow/ik_llama.cpp/pull/2988) by ikawrakow (it may change before merge); same bytes |
+| Low-bit lm_head for the MTP draft | `IK_MTP_OUTPUT_TYPE=q4_0` (off by default) | Qwen4 (qwen4exp) MTP: the draft's lm_head runs on a requantized copy; the main model keeps the original weight, so the text is the same, draft acceptance may drop slightly |
 
 **Upstream did it better or first, dropped from the fork:** GQA split-K flash attention for 2..7 query tokens
 ([#3005](https://github.com/ikawrakow/ik_llama.cpp/pull/3005); it beat our own few-row path by 6–19 % in generation with
@@ -47,13 +56,17 @@ slot cancelled while its prompt is read ([#2970](https://github.com/ikawrakow/ik
 restored on a token boundary ([#2827](https://github.com/ikawrakow/ik_llama.cpp/pull/2827)), the in-place VISION rope fix
 ([#2814](https://github.com/ikawrakow/ik_llama.cpp/pull/2814)), the CPU I32 → F32 copy that the GLM5NEXT MTP graph needs
 ([#3073](https://github.com/ikawrakow/ik_llama.cpp/pull/3073)), the Qwen4 pre-tokenizer and model types
-([#3083](https://github.com/ikawrakow/ik_llama.cpp/pull/3083); we had a local port of the same). Upstream [#3071](https://github.com/ikawrakow/ik_llama.cpp/pull/3071)
+([#3083](https://github.com/ikawrakow/ik_llama.cpp/pull/3083); we had a local port of the same). Our fix for
+`reasoning_effort: "off"` in `chat_template_kwargs` was merged upstream as
+[#3098](https://github.com/ikawrakow/ik_llama.cpp/pull/3098) and left the series. Upstream [#3071](https://github.com/ikawrakow/ik_llama.cpp/pull/3071)
 (CPU FA without a mask, for vision) is a different case from our AMX FA over an index and is kept as upstream wrote it.
 
 ## Measurements: fork vs upstream `main`
 
-Measured on the previous base `e7742f52`; after the rebase onto `241f7499` a short check (prompt processing and
-generation to 32K, perplexity / KLD against upstream) gave the same numbers within noise. Quiet runs (no other load on the host). Xeon Gold 5412U (a VM with 48 vCPUs on its 24 cores, one NUMA node, DDR5),
+Measured on the base `e7742f52`; after the rebase onto `241f7499` a short check (prompt processing and
+generation to 32K, perplexity / KLD against upstream) gave the same numbers within noise. After the rebase onto
+`d4d74c52` the fork gave the same greedy text as the previous build on Qwen4-35B-A3B with MTP (17 prompts) and the same
+generation speed within noise; the tables below were not re-measured. Quiet runs (no other load on the host). Xeon Gold 5412U (a VM with 48 vCPUs on its 24 cores, one NUMA node, DDR5),
 24 threads, no GPU. Upstream `main` at `e7742f52` and this fork built the same way (GCC 14.2, Release, `GGML_NATIVE=ON`,
 `GGML_IQK_FA_ALL_QUANTS=ON`); flash attention on, fused MoE on (the default). Original weights only:
 
@@ -120,6 +133,28 @@ fork with the AMX flash attention off 0.54 (84.8 %); an F16 reference made from 
 them (PPL 40.7). The model is very sensitive to the precision of the activations here, so these KLDs do not rank the
 paths; the fork's perplexity is within the spread of upstream's own two paths.
 
+**Token-generation switches (opt-in)**, Qwen4-35B-A3B (hybrid DeltaNet + attention, MoE 256 experts / 8 active) —
+unsloth `UD-Q4_K_M` GGUF of the original weights, `llama-server -t 24 -tb 24 -c 65536 -ub 4096 --defer-ple`, AMX on,
+greedy. All points ran at the same time on one page cache with requests interleaved, 5 repeats, quiet host; medians of
+generation tokens/s after a 512-token prompt (0.5K) and after a cached 32K prompt. Switches add up from row to row:
+
+| Switches on | MTP off, 0.5K | 32K | MTP n_max=1, 0.5K | 32K |
+|---|---|---|---|---|
+| none (the default) | 35.94 | 32.38 | 47.35 | 39.40 |
+| `IK_MM_FUSE_NOOP=1` | 36.86 (+2.6 %) | 33.56 (+3.7 %) | | |
+| + `IK_MV_SPLIT=1` | 36.79 (+2.4 %) | 33.71 (+4.1 %) | | |
+| + `IK_TINY_RUN=1` | 37.56 (+4.5 %) | 33.93 (+4.8 %) | 50.46 (+6.6 %) | 40.17 (+2.0 %) |
+| + `IK_HIER_BARRIER=1` | **38.47 (+7.0 %)** | **34.87 (+7.7 %)** | 50.73 (+7.2 %) | 41.25 (+4.7 %) |
+| + `IK_MTP_OUTPUT_TYPE=q4_0` | | | **51.50 (+8.8 %)** | **41.93 (+6.4 %)** |
+
+The text of all 17 test prompts was byte-identical to the switches off at every point. Draft acceptance with the q4_0
+draft head: 1255 / 1290 against 1260 / 1285. `IK_MV_SPLIT` alone is within noise here. On a Q8_0_R8 quant of the same
+architecture (dense tensors interleaved, so `IK_MV_SPLIT` does not apply) with MTP n_max=1 and `-c 262144`: four switches
++4.1 % / +4.6 %, all five +5.8 % / +7.9 % at 0.5K / 32K, text identical. Prompt processing is not the target; at 32K it
+stayed within the spread of single samples (569–634 against 582 tokens/s). On 0–128K context ladders (one server at a
+time) the q4_0 draft head was slower than without it at 4K (−4 % and −17 % on the two models) and faster at 128K (+4 %,
++6 %); the cause is not known yet.
+
 **Embeddings** (branch `emb`): Qwen3-Embedding-0.6B Q8_0, 12 threads: 1393 → 2804 tokens/s at one sequence when the
 lm_head is dropped (it was 36 % of an embedding batch; measured on the previous upstream base); the embeddings are
 the same bytes.
@@ -152,10 +187,12 @@ on the upstream kernels, so run Q4_K / Q6_K / IQ models without `-rtr`.
 ## Known gaps
 
 - AMX paths need Linux and a CPU with AMX-BF16; only one machine (Xeon Gold 5412U) was measured.
-- The vision, MTP-logits and checkpoint-pool patches were not re-run after this rebase (they need models larger than our
-  test VM); they build and their code did not change in the rebase. The GLM5NEXT fused DSA patch was fixed in this rebase
-  (its per-cell bias was allocated as F32 while it is filled as F16) and checked against the generic DSA path at 8K
-  tokens: mean KLD 0.0032 (0.0039 before the fix), same top-1 98.6 %.
+- The vision, MTP-logits and checkpoint-pool patches were not re-run after the rebase onto `241f7499` (they need models
+  larger than our test VM); they build and their code did not change in the rebase. The GLM5NEXT fused DSA patch was
+  fixed in that rebase (its per-cell bias was allocated as F32 while it is filled as F16) and checked against the generic
+  DSA path at 8K tokens: mean KLD 0.0032 (0.0039 before the fix), same top-1 98.6 %. After the rebase onto `d4d74c52`
+  only the Qwen4 server path with MTP was checked (text identical to the previous build).
+- The opt-in decode switches were measured on one model family (Qwen4-35B-A3B) only; other models were not checked.
 - The AMX dense up/gate path changes the greedy answer of some MoE models slightly without a speed gain on long prompts;
   we run those with `IK_AMX_DENSE_UG=0`.
 - The AMX MoE up/gate path handles SiLU only, so the expert up/gate of GELU models (Gemma) stays on iqk; Q5_1 experts
