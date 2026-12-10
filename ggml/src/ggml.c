@@ -3275,6 +3275,7 @@ struct ggml_compute_state_shared {
     atomic_int current_chunk; // currently processing chunk during mul_mat, shared between all the threads
 
     enum ggml_status ec;
+    int tiny_run_end[2]; // last node of a run of tiny nodes computed by thread 0 alone, by run parity (ggml_tiny_run_end)
 };
 
 struct ggml_compute_state {
@@ -31809,6 +31810,53 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
     return cplan;
 }
 
+// ---- tiny-node runs (token generation), opt-in with IK_TINY_RUN=1 ----
+// A decode graph of a hybrid model has ~2000 executed nodes, more than half of them elementwise ops on a few thousand
+// floats that cost less than the barrier after them. With IK_TINY_RUN=1, a run of such nodes (n_batch <= 4) is computed
+// by thread 0 alone, one node after another, and the team meets at one barrier after the run instead of one per node.
+// Each op still runs its own code with nth = 1, so the results do not change. IK_TINY_MAX sets the size limit
+// (elements of the result, default 1024): larger limits can pull strided copies onto one thread and lose more than
+// the barriers save.
+static int ggml_tiny_max(void) {
+    static int v = -2;
+    if (v == -2) {
+        const char * e = getenv("IK_TINY_RUN");
+        if (!e || atoi(e) == 0) v = 0;
+        else { const char * m = getenv("IK_TINY_MAX"); v = m ? atoi(m) : 1024; }
+    }
+    return v;
+}
+static bool ggml_is_tiny_node(const struct ggml_tensor * t, int64_t max_ne) {
+    switch (t->op) {
+        case GGML_OP_SCALE: case GGML_OP_UNARY: case GGML_OP_ADD: case GGML_OP_ADD1: case GGML_OP_SUB: case GGML_OP_MUL:
+        case GGML_OP_DIV: case GGML_OP_FMA: case GGML_OP_CLAMP: case GGML_OP_SQRT: case GGML_OP_SQR: case GGML_OP_SUM_ROWS:
+        case GGML_OP_SOFT_MAX: case GGML_OP_MULTI_ADD: case GGML_OP_MULTI_ADD_UNARY: case GGML_OP_FUSED_MUL_UNARY:
+        case GGML_OP_RMS_NORM: case GGML_OP_FUSED_RMS_NORM: case GGML_OP_NORM: case GGML_OP_L2_NORM: case GGML_OP_CONT:
+        case GGML_OP_CPY: case GGML_OP_DUP: case GGML_OP_CONCAT: case GGML_OP_REPEAT: case GGML_OP_MUL_MULTI_ADD: case GGML_OP_GLU:
+            break;
+        default: return false;
+    }
+    if (ggml_nelements(t) > max_ne) return false;
+    for (int j = 0; j < GGML_MAX_SRC; ++j) {
+        if (t->src[j] && ggml_nelements(t->src[j]) > 4*max_ne) return false;
+    }
+    return true;
+}
+// index of the last node of the tiny run starting at node_n, or -1 when there are fewer than two tiny nodes in a row
+static int ggml_tiny_run_end(const struct ggml_cgraph * cgraph, int node_n, int n_batch) {
+    const int max_ne = ggml_tiny_max();
+    if (max_ne <= 0 || n_batch > 4) return -1;
+    if (!ggml_is_tiny_node(cgraph->nodes[node_n], max_ne)) return -1;
+    int last = node_n, count = 1;
+    for (int j = node_n + 1; j < cgraph->n_nodes; ++j) {
+        const struct ggml_tensor * t = cgraph->nodes[j];
+        if (ggml_is_noop(t)) continue;
+        if (!ggml_is_tiny_node(t, max_ne)) break;
+        last = j; ++count;
+    }
+    return count >= 2 ? last : -1;
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
 
@@ -31831,10 +31879,36 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     int64_t t_eval  = 0;
 #endif
 
+    int tiny_k = 0;
     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
         if (ggml_is_noop(node)) continue;
+
+        if (state->shared->n_threads > 1) {
+            const int run_end = ggml_tiny_run_end(cgraph, node_n, state->shared->n_batch);
+            if (run_end >= 0) {
+                if (state->ith == 0) {
+                    struct ggml_compute_state_shared solo = *state->shared;
+                    solo.n_threads = 1;
+                    struct ggml_compute_params p1 = params;
+                    p1.ith = 0; p1.nth = 1; p1.shared = &solo;
+                    int j = node_n;
+                    for (; j <= run_end; ++j) {
+                        if (ggml_is_noop(cgraph->nodes[j])) continue;
+                        j = ggml_compute_forward(&p1, cgraph->nodes[j], cgraph, j);
+                    }
+                    // an op may fuse past the run; whatever it consumed is done and the team skips it
+                    state->shared->tiny_run_end[tiny_k & 1] = j - 1;
+                }
+                ggml_barrier(state->shared);
+                // two slots: thread 0 cannot reach the run after next before every thread has read this one
+                node_n = state->shared->tiny_run_end[tiny_k & 1];
+                ++tiny_k;
+                if (state->shared->ec != GGML_STATUS_SUCCESS) break;
+                continue;
+            }
+        }
 
 #if IK_PRINT_TIMING
         int64_t tim1 = ggml_time_us();
@@ -31895,6 +31969,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.abort_callback_data     =*/ NULL,
         /*.current_chunk           =*/ 0,
         /*.ec                      =*/ GGML_STATUS_SUCCESS,
+        /*.tiny_run_end            =*/ {0, 0},
     };
 
 #ifdef GGML_USE_OPENMP
