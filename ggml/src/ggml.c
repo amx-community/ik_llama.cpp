@@ -19543,18 +19543,26 @@ static int ggml_compute_forward_mul_mat(
                 cgraph->nodes[node_n+1]->src[0] == dst && cgraph->nodes[node_n+1]->src[1] == src1) {
                 aec[n_aec++] = cgraph->nodes[++node_n];
             }
-            while (node_n < cgraph->n_nodes - 1 &&
-                   cgraph->nodes[node_n+1]->op == GGML_OP_MUL_MAT &&
-                   cgraph->nodes[node_n+1]->src[1] == src1 &&
-                   cgraph->nodes[node_n+1]->src[0]->type != GGML_TYPE_F8_E4M3_KS &&
-                   type_traits[cgraph->nodes[node_n+1]->src[0]->type].vec_dot_type == vec_dot_type) {
-                struct ggml_tensor * dst_next  = cgraph->nodes[node_n+1];
+            // Matmuls that share src1 reuse its quantized copy. By default only the adjacent node is checked. Views/reshapes of
+            // the previous result often sit between such matmuls (DeltaNet qkv_mixed / z / beta / alpha, qwen4exp
+            // mix_down / hc_inject); IK_MM_FUSE_NOOP=1 looks past these no-op nodes as well.
+            static int fuse_noop = -1;
+            if (fuse_noop < 0) { const char * e = getenv("IK_MM_FUSE_NOOP"); fuse_noop = e && atoi(e) != 0; }
+            while (true) {
+                int node_next = node_n + 1;
+                if (fuse_noop) while (node_next < cgraph->n_nodes && ggml_is_noop(cgraph->nodes[node_next])) ++node_next;
+                if (!(node_next < cgraph->n_nodes &&
+                      cgraph->nodes[node_next]->op == GGML_OP_MUL_MAT &&
+                      cgraph->nodes[node_next]->src[1] == src1 &&
+                      cgraph->nodes[node_next]->src[0]->type != GGML_TYPE_F8_E4M3_KS &&
+                      type_traits[cgraph->nodes[node_next]->src[0]->type].vec_dot_type == vec_dot_type)) break;
+                struct ggml_tensor * dst_next  = cgraph->nodes[node_next];
                 struct ggml_tensor * src0_next = dst_next->src[0];
                 GGML_ASSERT(dst_next->type == GGML_TYPE_F32);
                 GGML_ASSERT(src0_next->ne[0] == ne00);
                 //if (ith == 0) printf("Fusing %s\n", src0_next->name);
                 struct iqk_exact_cols ec_next;
-                const bool fold_next = ggml_nt_aec_fold(cgraph, node_n + 1, dst_next, src1, &ec_next);
+                const bool fold_next = ggml_nt_aec_fold(cgraph, node_next, dst_next, src1, &ec_next);
                 const bool done_next = iqk_mul_mat_4d(src0_next->ne[1], ne11, ne00,
                     src0_next->ne[2], src0_next->ne[3], ne12, ne13, src0_next->nb[2], src0_next->nb[3], row_size*ne11, row_size*ne11*ne12,
                     dst_next->nb[2]/sizeof(float), dst_next->nb[3]/sizeof(float),
@@ -19562,7 +19570,7 @@ static int ggml_compute_forward_mul_mat(
                     vec_dot_type, wdata, row_size,
                     (float *)dst_next->data, dst_next->nb[1]/sizeof(float), ith, nth, fold_next ? &ec_next : NULL);
                 if (!done_next) break;
-                ++node_n;
+                node_n = node_next;
                 if (fold_next) ++node_n;
                 if (n_aec < (int)(sizeof(aec)/sizeof(aec[0])) && node_n < cgraph->n_nodes - 1 &&
                     cgraph->nodes[node_n+1]->op == GGML_OP_ADD_EXACT_COLS &&
